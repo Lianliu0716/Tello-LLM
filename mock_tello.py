@@ -18,6 +18,9 @@ class MockTello:
         self.speed = 10
         self.battery = 100
         self.stream_on = False
+        # 模拟前方障碍物的距离（毫米）。8190 表示前方没有障碍物（超出量程）。
+        # 调试时可以改小（例如 600）来测试“前方距离不够，拒绝往前飞”。
+        self.front_tof_mm = 8190
         logging.info("--- MOCK TELLO INITIALIZED ---")
 
     def connect(self):
@@ -67,6 +70,13 @@ class MockTello:
     def get_battery(self):
         logging.info(f"SIMULATOR: Querying battery. Returning {self.battery}%.")
         return self.battery
+
+    def send_read_command(self, command):
+        if command == "EXT tof?":
+            logging.info(f"SIMULATOR: Querying front ToF. Returning {self.front_tof_mm} mm.")
+            return f"tof {self.front_tof_mm}"
+        logging.warning(f"SIMULATOR: Unknown read command: {command}")
+        return "unknown command"
 
     def streamon(self):
         logging.info("SIMULATOR: Video stream ON.")

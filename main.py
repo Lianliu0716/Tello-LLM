@@ -167,12 +167,9 @@ def main():
                             'content': f"错误: 工具 '{func_name}' 不存在。",
                             'tool_call_id': tool_call.get('id', '')
                         })
-                
-                # 让LLM根据工具执行结果进行总结
-                final_response = ollama.chat(model=LLM_MODEL, messages=messages)
-                log_token_rate(final_response, "执行总结")
-                logging.info(f"LLM: {final_response['message']['content']}")
-                messages.append(final_response['message'])
+
+                # 不再让LLM总结执行结果：动作已经完成，上面已直接打印工具执行结果，
+                # 省去一次LLM调用（约5秒）。工具结果仍保留在 messages 中供后续对话参考。
 
             except Exception as e:
                 logging.error(f"与LLM交互或执行工具时出错: {e}")

@@ -1,12 +1,17 @@
-from djitellopy import Tello
 import logging
+import re
+from typing import Optional
+
+from config import MAX_MOVE_CM, REQUIRE_FRONT_SENSOR, FRONT_SAFETY_MARGIN_CM
+
+MIN_MOVE_CM = 20  # Tello 本身支持的最小移动距离
 
 class DroneTools:
     """
     封装所有可供LLM调用的无人机控制工具。
     每个公开方法都是一个独立的、原子性的工具。
     """
-    def __init__(self, tello_instance: Tello):
+    def __init__(self, tello_instance):
         self.tello = tello_instance
 
     def takeoff(self) -> str:
@@ -40,13 +45,29 @@ class DroneTools:
         Moves the drone in a specific direction for a certain distance.
         
         :param direction: 移动方向, 必须是 ['forward', 'back', 'left', 'right', 'up', 'down'] 中的一个。
-        :param distance_cm: 移动距离（厘米）, 必须在 20 到 500 之间。
+        :param distance_cm: 移动距离（厘米）, 必须在 20 到 MAX_MOVE_CM（见 config.py）之间。
+        往前飞之前会先读取前方测距感测器，距离不够会拒绝执行。
         """
         if direction not in ['forward', 'back', 'left', 'right', 'up', 'down']:
             return f"错误: 无效的方向 '{direction}'"
-        if not 20 <= distance_cm <= 500:
-            return f"错误: 无效的距离 {distance_cm} cm. 距离必须在 20 到 500 厘米之间。"
-        
+        # LLM 有时会把数字给成字符串或小数，统一转成整数；转不了就拒绝
+        try:
+            if isinstance(distance_cm, bool):
+                raise ValueError
+            distance_cm = int(float(distance_cm))
+        except (TypeError, ValueError):
+            return f"错误: 无效的距离 '{distance_cm}'，必须是整数（厘米）。"
+        if not MIN_MOVE_CM <= distance_cm <= MAX_MOVE_CM:
+            logging.warning(f"已拒绝移动指令: {direction} {distance_cm} cm 超出安全范围。")
+            return (f"已拒绝执行: 距离 {distance_cm} cm 超出安全范围。"
+                    f"单次移动必须在 {MIN_MOVE_CM} 到 {MAX_MOVE_CM} 厘米之间。")
+
+        if direction == 'forward':
+            refusal = self._check_front_clearance(distance_cm)
+            if refusal:
+                logging.warning(refusal)
+                return refusal
+
         try:
             move_func = getattr(self.tello, f"move_{direction}")
             move_func(distance_cm)
@@ -54,6 +75,41 @@ class DroneTools:
         except Exception as e:
             logging.error(f"向 {direction} 移动时发生错误: {e}")
             return f"移动失败: {e}"
+
+    def _read_front_distance_cm(self) -> Optional[int]:
+        """
+        读取前方测距感测器的距离（厘米）。读不到时返回 None。
+        使用 Tello Talent (RoboMaster TT) 扩展模组的 `EXT tof?` 指令，回传格式为 "tof 1234"（毫米）。
+        前方没有障碍物（超出量程）时感测器会回传约 8190，属于正常读数。
+        """
+        try:
+            response = self.tello.send_read_command("EXT tof?")
+        except Exception as e:
+            logging.warning(f"读取前方测距感测器失败: {e}")
+            return None
+        match = re.fullmatch(r"\s*tof\s+(\d+)\s*", str(response))
+        if not match:
+            logging.warning(f"前方测距感测器回传无法解析: {response!r}")
+            return None
+        return int(match.group(1)) // 10
+
+    def _check_front_clearance(self, distance_cm: int) -> Optional[str]:
+        """往前飞之前检查前方距离。可以飞返回 None，否则返回拒绝原因。"""
+        front_cm = self._read_front_distance_cm()
+        if front_cm is None:
+            if REQUIRE_FRONT_SENSOR:
+                return ("已拒绝执行: 读不到前方测距感测器，无法确认前方是否安全，"
+                        "所以不往前飞。（一般的 Tello 没有前方感测器；"
+                        "若确定要在没有前方保护的情况下飞行，请把 config.py 的 "
+                        "REQUIRE_FRONT_SENSOR 改为 False。）")
+            logging.warning("读不到前方测距感测器，在没有前方避障保护的情况下往前飞。")
+            return None
+        needed_cm = distance_cm + FRONT_SAFETY_MARGIN_CM
+        if front_cm < needed_cm:
+            return (f"已拒绝执行: 前方障碍物距离只有 {front_cm} cm，"
+                    f"往前飞 {distance_cm} cm 至少需要 {needed_cm} cm"
+                    f"（含 {FRONT_SAFETY_MARGIN_CM} cm 安全距离）。")
+        return None
 
     def rotate(self, direction: str, degrees: int) -> str:
         """

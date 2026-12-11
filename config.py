@@ -14,3 +14,19 @@ USE_REAL_DRONE = False
 # 设置为 False: 程序会先尝试将用户输入作为直接指令（如 "takeoff", "move forward 50"）进行解析。
 #              如果解析失败，才会调用LLM。这可以为简单指令节省时间。
 ALWAYS_USE_LLM = False
+
+# --- 安全限制 ---
+# 单次移动的距离上限（厘米）。无论LLM给出多大的数字，超过此值的移动都会被拒绝。
+# 建议保持在 50 到 100 之间；Tello 本身的最小移动距离是 20 厘米。
+MAX_MOVE_CM = 100
+
+# 往前飞之前是否必须先读到前方测距感测器的读数。
+# True : 读不到前方距离（没有感测器或读取失败）就拒绝往前飞。
+# False: 读不到时只发出警告，仍然往前飞（等于没有前方避障保护）。
+# 注意：只有 Tello Talent (RoboMaster TT) 加装扩展模组才有前方测距感测器；
+#       一般的 Tello / Tello EDU 只有朝下的测距，没有前方感测器。
+REQUIRE_FRONT_SENSOR = True
+
+# 往前飞完之后，前方至少还要留下的安全距离（厘米）。
+# 前方距离 < 移动距离 + 此值 时，拒绝往前飞。
+FRONT_SAFETY_MARGIN_CM = 30
