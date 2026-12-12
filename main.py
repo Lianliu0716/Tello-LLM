@@ -3,10 +3,14 @@ import json
 import logging
 import traceback
 import os
+import re
+import sys
 import time
-from typing import Union 
+import threading
+from typing import Union
 
-from config import LLM_MODEL, TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE, ALWAYS_USE_LLM
+from config import (LLM_MODEL, LLM_THINK, LLM_KEEP_ALIVE, TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM,
+                    USE_REAL_DRONE, ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
@@ -18,6 +22,11 @@ else:
     from mock_tello import MockTello as Tello 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# djitellopy prints every message through its own handler and then passes it on to the root
+# logger configured above, so each line appeared twice. Keep only djitellopy's own output.
+logging.getLogger('djitellopy').propagate = False
+# The HTTP client used by ollama logs one line per request; that is noise here.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 # 清空代理
 for proxy in ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY']:
@@ -25,12 +34,170 @@ for proxy in ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY']:
         os.environ[proxy] = ''
         
 
+# Every command sent to the drone must hold this lock, so that a keepalive query and a flight
+# command are never sent at the same time and cannot read each other's reply.
+drone_lock = threading.Lock()
+
+
+def keepalive_loop(tello, stop_event: threading.Event):
+    """
+    While the drone is flying, query its battery every KEEPALIVE_INTERVAL seconds.
+
+    A Tello lands by itself if it receives no command for 15 seconds while airborne. The main
+    loop sends nothing while it waits for the user to type or for the LLM to respond, so this
+    background thread periodically sends a query that does not move the drone, which resets
+    that timer.
+    """
+    tello_logger = logging.getLogger('djitellopy')
+    failures = 0
+    while not stop_event.wait(KEEPALIVE_INTERVAL):
+        if not tello.is_flying:
+            failures = 0
+            continue
+        with drone_lock:
+            if stop_event.is_set() or not tello.is_flying:
+                continue
+            # Temporarily raise djitellopy's log level so the console is not flooded with a
+            # "Send command / Response" pair every few seconds.
+            previous_level = tello_logger.level
+            tello_logger.setLevel(logging.WARNING)
+            try:
+                tello.send_read_command("battery?")
+                failures = 0
+            except Exception as e:
+                failures += 1
+                # Warn only on the first failure and then every 5th one, to avoid flooding.
+                if failures == 1 or failures % 5 == 0:
+                    logging.warning(f"Keepalive query failed (attempt {failures}): {e}")
+            finally:
+                tello_logger.setLevel(previous_level)
+
+
+# Only tools that are declared to the LLM may be called by it. Without this check a reply
+# naming any other attribute of DroneTools (for example a private helper) would be executed.
+ALLOWED_TOOLS = {tool['function']['name'] for tool in tools_definitions}
+
+# Spellings of the rotation direction accepted by the direct-command parser.
+ROTATE_DIRECTION_ALIASES = {
+    'clockwise': 'clockwise',
+    'cw': 'clockwise',
+    'counter_clockwise': 'counter_clockwise',
+    'counterclockwise': 'counter_clockwise',
+    'counter-clockwise': 'counter_clockwise',
+    'ccw': 'counter_clockwise',
+}
+UNIT_WORDS = {'cm', 'deg', 'degree', 'degrees', '°'}
+
+
+def normalize_direct_command(parts: list) -> list:
+    """
+    Tidy up a typed "move" / "rotate" command so that small variations are still executed
+    directly instead of being handed to the (much slower) LLM.
+
+    Accepted variations: "rotate counter clockwise 90" (two words), "rotate cw 90" /
+    "rotate ccw 90", a trailing unit word ("move left 30 cm"), and a unit glued to the
+    number ("30cm", "90°").
+    """
+    parts = list(parts)
+    if parts[0] == 'rotate':
+        if len(parts) >= 3 and parts[1] == 'counter' and parts[2] == 'clockwise':
+            parts[1:3] = ['counter_clockwise']
+        if len(parts) >= 2:
+            parts[1] = ROTATE_DIRECTION_ALIASES.get(parts[1], parts[1])
+    if len(parts) == 4 and parts[3] in UNIT_WORDS:
+        parts.pop()
+    if len(parts) == 3:
+        number_with_unit = re.fullmatch(r'(\d+)(cm|deg|degrees?|°)?', parts[2])
+        if number_with_unit:
+            parts[2] = number_with_unit.group(1)
+    return parts
+
+
+def extract_tool_calls(message) -> list:
+    """
+    Return the tool calls contained in an LLM reply as (name, arguments) pairs.
+
+    Normally they arrive in the structured `tool_calls` field. With thinking turned off,
+    qwen3 often writes the call as JSON text in the message content instead, e.g.
+    {"name": "rotate", "arguments": {"direction": "clockwise", "degrees": 90}},
+    so that form is parsed as a fallback.
+    """
+    calls = []
+    for tool_call in (message.get('tool_calls') or []):
+        function = tool_call['function']
+        calls.append((function['name'], dict(function['arguments'] or {})))
+    if calls:
+        return calls
+
+    content = message.get('content') or ''
+    decoder = json.JSONDecoder()
+    start = content.find('{')
+    while start != -1:
+        try:
+            obj, end = decoder.raw_decode(content, start)
+        except json.JSONDecodeError:
+            start = content.find('{', start + 1)
+            continue
+        if (isinstance(obj, dict) and isinstance(obj.get('name'), str)
+                and isinstance(obj.get('arguments', {}), dict)):
+            calls.append((obj['name'], obj.get('arguments') or {}))
+        start = content.find('{', end)
+    return calls
+
+
+def discard_typed_ahead_input():
+    """
+    Throw away anything typed while the previous command was still running.
+
+    Commands such as takeoff block for several seconds. Keys pressed during that time stay
+    in the terminal's buffer and were glued to the front of the next command: typing
+    "move forwa" during takeoff and then "move forward 30" produced the single line
+    "move forwamove forward 30", which could not be parsed and was handed to the LLM.
+    """
+    try:
+        import termios
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        # Not a terminal (input is piped) or not a POSIX system: nothing to discard.
+        pass
+
+
+SYSTEM_PROMPT = '你是一个专业的无人机控制助手。根据用户的指令，调用合适的工具来精确控制无人机。你的回答应该简洁并确认执行的动作。'
+
+
+def warm_up_llm():
+    """
+    Get the model ready before the first command needs it.
+
+    The first request after a pause took about 7 seconds, while the drone hovered and
+    waited: the model had to be loaded into memory and had to read the system prompt and
+    the tool definitions for the first time. Sending one throw-away request with the same
+    system prompt and tools pays both costs at startup instead. Its answer is discarded and
+    no tool is executed. LLM_KEEP_ALIVE keeps the model loaded between commands.
+    """
+    try:
+        started = time.time()
+        ollama.chat(
+            model=LLM_MODEL,
+            messages=[{'role': 'system', 'content': SYSTEM_PROMPT},
+                      {'role': 'user', 'content': '电量'}],
+            tools=tools_definitions,
+            think=LLM_THINK,
+            keep_alive=LLM_KEEP_ALIVE
+        )
+        logging.info(f"LLM '{LLM_MODEL}' is loaded and ready ({time.time() - started:.1f}s).")
+    except Exception as e:
+        logging.warning(f"Could not preload the LLM (direct commands still work): {e}")
+
+
 def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[str, None]:
     prompt = prompt.strip().lower()
     parts = prompt.split()
     if not parts:
         return None
     command = parts[0]
+    if command in ("move", "rotate"):
+        parts = normalize_direct_command(parts)
     try:
         if command in ["takeoff", "land", "get_battery", "emergency_stop"]:
             if len(parts) == 1:
@@ -84,8 +251,11 @@ def log_token_rate(response: dict, call_description: str):
 
 
 def main():
-    tello = Tello()
+    # The real drone is reached at config.TELLO_IP (direct mode and router mode use different
+    # addresses); the simulator needs no address.
+    tello = Tello(host=TELLO_IP) if USE_REAL_DRONE else Tello()
     video_streamer = None
+    keepalive_stop = threading.Event()
     if USE_REAL_DRONE:
         logging.info("--- 运行模式: 真实无人机 ---")
     else:
@@ -111,17 +281,24 @@ def main():
         else:
             logging.info("视频流处理已在后台启动（不显示画面）。")
         drone_tools = DroneTools(tello)
-        messages = [{'role': 'system', 'content': '你是一个专业的无人机控制助手。根据用户的指令，调用合适的工具来精确控制无人机。你的回答应该简洁并确认执行的动作。'}]
+        threading.Thread(target=keepalive_loop, args=(tello, keepalive_stop), daemon=True).start()
+        # Load the model in the background so the prompt is available immediately.
+        threading.Thread(target=warm_up_llm, daemon=True).start()
+        logging.info(f"Keepalive started: querying the drone every {KEEPALIVE_INTERVAL}s while flying, "
+                     "to prevent the automatic landing after 15s without a command.")
+        messages = [{'role': 'system', 'content': SYSTEM_PROMPT}]
 
         # --- 主交互循环 ---
         while video_streamer.running:
+            discard_typed_ahead_input()
             prompt = input(">>> 请输入指令 (输入 'quit' 退出): ")
             if prompt.lower() in ['quit', 'exit']:
                 break
             
             direct_result = None
             if not ALWAYS_USE_LLM:
-                direct_result = try_direct_command_execution(prompt, drone_tools)
+                with drone_lock:
+                    direct_result = try_direct_command_execution(prompt, drone_tools)
             
             if direct_result:
                 logging.info(f"直接指令执行结果: {direct_result}")
@@ -135,37 +312,34 @@ def main():
                 response = ollama.chat(
                     model=LLM_MODEL,
                     messages=messages,
-                    tools=tools_definitions
+                    tools=tools_definitions,
+                    think=LLM_THINK,
+                    keep_alive=LLM_KEEP_ALIVE
                 )
                 log_token_rate(response, "工具决策")
-                
+
                 response_message = response['message']
                 messages.append(response_message)
-                
-                if not response_message.get('tool_calls'):
+
+                tool_calls = extract_tool_calls(response_message)
+                if not tool_calls:
                     logging.info(f"LLM: {response_message['content']}")
                     continue
 
                 # 执行工具调用
-                for tool_call in response_message['tool_calls']:
-                    func_name = tool_call['function']['name']
-                    args = tool_call['function']['arguments']
+                for func_name, args in tool_calls:
                     logging.info(f"LLM 正在尝试调用工具: `{func_name}` 参数: {args}")
-                    if hasattr(drone_tools, func_name):
+                    if func_name in ALLOWED_TOOLS:
                         tool_func = getattr(drone_tools, func_name)
-                        result = tool_func(**args)
+                        with drone_lock:
+                            result = tool_func(**args)
                         logging.info(f"工具执行结果: {result}")
-                        messages.append({
-                            'role': 'tool',
-                            'content': result,
-                            'tool_call_id': tool_call.get('id', '')
-                        })
+                        messages.append({'role': 'tool', 'content': result})
                     else:
                         logging.error(f"错误: LLM 尝试调用一个不存在的工具 '{func_name}'")
                         messages.append({
                             'role': 'tool',
-                            'content': f"错误: 工具 '{func_name}' 不存在。",
-                            'tool_call_id': tool_call.get('id', '')
+                            'content': f"错误: 工具 '{func_name}' 不存在。"
                         })
 
                 # 不再让LLM总结执行结果：动作已经完成，上面已直接打印工具执行结果，
@@ -182,20 +356,30 @@ def main():
         logging.critical(traceback.format_exc())
     finally:
         logging.info("开始执行清理程序...")
+        keepalive_stop.set()
         if video_streamer and video_streamer.running:
             video_streamer.stop()
 
         if USE_REAL_DRONE and 'tello' in locals() and tello.is_flying:
             logging.warning("无人机仍在空中，正在执行自动降落...")
-            try:
-                tello.land()
-            except Exception as e:
-                logging.error(f"自动降落失败，尝试紧急停止: {e}")
-                tello.emergency()
+            # Hold the lock so the landing cannot collide with a keepalive query still in progress.
+            with drone_lock:
+                try:
+                    tello.land()
+                except Exception as e:
+                    logging.error(f"自动降落失败，尝试紧急停止: {e}")
+                    tello.emergency()
         
         if 'tello' in locals():
-            tello.streamoff()
-            
+            try:
+                tello.streamoff()
+            except Exception as e:
+                # Typically the drone has powered off or the Wi-Fi dropped, so the command
+                # cannot be sent. Nothing is left to clean up on the drone in that case.
+                logging.warning(f"Could not turn the video stream off (drone unreachable?): {e}")
+                # Stop djitellopy from retrying the same command when the object is destroyed.
+                tello.stream_on = False
+
         logging.info("程序已安全退出。")
 
 

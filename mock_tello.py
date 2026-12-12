@@ -72,6 +72,11 @@ class MockTello:
         return self.battery
 
     def send_read_command(self, command):
+        if command == "battery?":
+            # main.py's keepalive thread sends this query every few seconds; log at debug
+            # level to avoid flooding the console.
+            logging.debug(f"SIMULATOR: Keepalive battery query. Returning {self.battery}.")
+            return str(self.battery)
         if command == "EXT tof?":
             logging.info(f"SIMULATOR: Querying front ToF. Returning {self.front_tof_mm} mm.")
             return f"tof {self.front_tof_mm}"

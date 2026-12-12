@@ -1,10 +1,61 @@
 import logging
 import re
+import time
 from typing import Optional
 
 from config import MAX_MOVE_CM, REQUIRE_FRONT_SENSOR, FRONT_SAFETY_MARGIN_CM
 
 MIN_MOVE_CM = 20  # Tello 本身支持的最小移动距离
+
+# How long to keep collecting reply packets after an expansion ("EXT") command, in seconds.
+EXPANSION_REPLY_WINDOW = 0.4
+
+# The front sensor returns 8190/8191 mm (about 819 cm) when nothing is within its range.
+# Any reading at or above this value is treated as "no obstacle detected".
+FRONT_OUT_OF_RANGE_CM = 800
+
+
+def query_expansion(tello, command: str, expected_prefix: str) -> Optional[str]:
+    """
+    Send an expansion-kit command such as "EXT tof?" and return the reply that starts with
+    `expected_prefix` (for example "tof"), or None if no such reply arrived.
+
+    Why this is needed: on this RoboMaster TT (controller firmware esp32v1.0.0.22) every EXT
+    command is answered with TWO packets, first the noise line "unknown command: keepalive"
+    and then the real answer ("tof 8191", "led ok", ...). djitellopy returns only the first
+    packet, so it reported the noise and left the real answer queued, where it would have
+    been mistaken for the reply to the NEXT command. This helper collects all packets for a
+    short time, picks the one we asked for, and leaves the queue empty.
+    """
+    # The real djitellopy object exposes its queue of unread replies; the simulator does not.
+    get_udp_object = getattr(tello, "get_own_udp_object", None)
+    pending = get_udp_object()["responses"] if get_udp_object else None
+
+    # Silence djitellopy while we do this: it would log the noise packet as if it were the
+    # answer ("Response EXT tof?: 'unknown command: keepalive'"), which is misleading.
+    tello_logger = logging.getLogger("djitellopy")
+    previous_level = tello_logger.level
+    tello_logger.setLevel(logging.WARNING)
+    try:
+        if pending is not None:
+            pending.clear()
+        replies = [str(tello.send_read_command(command))]
+
+        if pending is not None:
+            deadline = time.time() + EXPANSION_REPLY_WINDOW
+            while time.time() < deadline:
+                while pending:
+                    replies.append(pending.pop(0).decode("utf-8", errors="replace"))
+                time.sleep(0.02)
+    finally:
+        tello_logger.setLevel(previous_level)
+
+    for reply in replies:
+        reply = reply.strip()
+        if reply.startswith(expected_prefix):
+            return reply
+    logging.warning(f"No '{expected_prefix}' reply to {command!r}; received: {replies!r}")
+    return None
 
 class DroneTools:
     """
@@ -13,6 +64,23 @@ class DroneTools:
     """
     def __init__(self, tello_instance):
         self.tello = tello_instance
+
+    def _explain_failure(self, action: str, error: Exception) -> str:
+        """Turn a low-level failure into a message that says what happened and what to do."""
+        text = str(error)
+        if 'motor stop' in text.lower():
+            # The drone answered, but its motors are off: it is on the ground. This happens
+            # when it landed by itself (15 s without a command, low battery, overheating)
+            # while the program still believed it was flying. Record the real state so the
+            # keepalive thread and the exit handler stop treating it as airborne.
+            self.tello.is_flying = False
+            return (f"{action} failed: the drone is on the ground with its motors stopped "
+                    "(it may have landed by itself). Send 'takeoff' first.")
+        if isinstance(error, OSError):
+            return (f"{action} failed: lost the network connection to the drone ({text}). "
+                    "It may have powered off (overheating or low battery) or the Wi-Fi may have "
+                    "dropped. Reconnect the Wi-Fi to the drone and restart the program.")
+        return f"{action} failed: {text}"
 
     def takeoff(self) -> str:
         """
@@ -25,7 +93,7 @@ class DroneTools:
             return "无人机已成功起飞。"
         except Exception as e:
             logging.error(f"起飞时发生错误: {e}")
-            return f"起飞失败: {e}"
+            return self._explain_failure("Takeoff", e)
 
     def land(self) -> str:
         """
@@ -37,7 +105,7 @@ class DroneTools:
             return "无人机已成功降落。"
         except Exception as e:
             logging.error(f"降落时发生错误: {e}")
-            return f"降落失败: {e}"
+            return self._explain_failure("Landing", e)
 
     def move(self, direction: str, distance_cm: int) -> str:
         """
@@ -74,7 +142,7 @@ class DroneTools:
             return f"已朝 {direction} 方向移动 {distance_cm} 厘米。"
         except Exception as e:
             logging.error(f"向 {direction} 移动时发生错误: {e}")
-            return f"移动失败: {e}"
+            return self._explain_failure("Move", e)
 
     def _read_front_distance_cm(self) -> Optional[int]:
         """
@@ -83,9 +151,11 @@ class DroneTools:
         前方没有障碍物（超出量程）时感测器会回传约 8190，属于正常读数。
         """
         try:
-            response = self.tello.send_read_command("EXT tof?")
+            response = query_expansion(self.tello, "EXT tof?", "tof")
         except Exception as e:
             logging.warning(f"读取前方测距感测器失败: {e}")
+            return None
+        if response is None:
             return None
         match = re.fullmatch(r"\s*tof\s+(\d+)\s*", str(response))
         if not match:
@@ -105,6 +175,15 @@ class DroneTools:
             logging.warning("读不到前方测距感测器，在没有前方避障保护的情况下往前飞。")
             return None
         needed_cm = distance_cm + FRONT_SAFETY_MARGIN_CM
+        # Show the reading every time, so it is visible that the check ran and what it saw.
+        # The sensor reports about 819 cm when nothing is within its range (roughly 1 m).
+        if front_cm >= FRONT_OUT_OF_RANGE_CM:
+            logging.info(f"Front distance sensor: nothing within range. "
+                         f"Need {needed_cm} cm clear to fly forward {distance_cm} cm -> allowed.")
+        else:
+            verdict = "allowed" if front_cm >= needed_cm else "REFUSED"
+            logging.info(f"Front distance sensor: obstacle at {front_cm} cm. "
+                         f"Need {needed_cm} cm clear to fly forward {distance_cm} cm -> {verdict}.")
         if front_cm < needed_cm:
             return (f"已拒绝执行: 前方障碍物距离只有 {front_cm} cm，"
                     f"往前飞 {distance_cm} cm 至少需要 {needed_cm} cm"
@@ -132,7 +211,7 @@ class DroneTools:
             return f"已向 {direction} 方向旋转 {degrees} 度。"
         except Exception as e:
             logging.error(f"旋转时发生错误: {e}")
-            return f"旋转失败: {e}"
+            return self._explain_failure("Rotation", e)
 
     def get_battery(self) -> str:
         """

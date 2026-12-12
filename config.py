@@ -1,8 +1,28 @@
 # 本地模型名
-LLM_MODEL = "qwen3:1.7b" 
+LLM_MODEL = "qwen3:1.7b"
+
+# Whether the model may "think" before answering. With thinking on, qwen3 takes roughly
+# 5-10 seconds per command on this machine; with it off, about 1 second, and it picked the
+# same tools in our tests. Keep it off for flying: a slow answer leaves the drone hovering.
+LLM_THINK = False
+
+# How long Ollama keeps the model in memory after a request. Loading it again takes several
+# seconds, during which the drone would hover and wait, so keep it loaded for a whole session.
+LLM_KEEP_ALIVE = "30m"
+
+# IP address of the drone.
+# Direct mode (computer connected to the TELLO-XXXXXX / RMTT-XXXXXX Wi-Fi): always "192.168.10.1".
+# Router mode (drone joined to the home Wi-Fi): the address the router assigned to the drone,
+#   which python utils/find_drone.py can find.
+TELLO_IP = "192.168.10.1"
 
 # Tello无人机的默认等待超时时间（秒）
 TELLO_COMMAND_TIMEOUT = 15
+
+# Keepalive interval in seconds. A Tello lands by itself after 15 seconds without a command
+# while airborne, so the program queries the battery this often during flight.
+# Must be well below 15.
+KEEPALIVE_INTERVAL = 5
 
 # 是否显示实时视频画面。在远程调试或无图形界面的环境下，请设置为 False
 SHOW_VIDEO_STREAM = False
