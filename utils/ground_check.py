@@ -1,21 +1,27 @@
 """
 Tello 地面连线测试：只连线、读取状态，绝对不会起飞。
 
-用法（电脑要先连上 TELLO-XXXXXX 的 Wi-Fi）：
+用法（电脑要先连上 TELLO-XXXXXX 或 RMTT-XXXXXX 的 Wi-Fi）：
     conda activate drone
     python utils/ground_check.py
 """
 import logging
+import os
 import sys
 
 from djitellopy import Tello
+
+# Make config.py in the parent directory importable no matter where this script is run from.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import TELLO_IP  # noqa: E402
+from tello_tools import query_expansion  # noqa: E402
 
 logging.getLogger("djitellopy").setLevel(logging.WARNING)
 
 
 def main():
-    print("1/3 正在连线 Tello（约需 5 秒）...")
-    tello = Tello()
+    print(f"1/3 正在连线 Tello（{TELLO_IP}，约需 5 秒）...")
+    tello = Tello(host=TELLO_IP)
     tello.RESPONSE_TIMEOUT = 7
     try:
         tello.connect()
@@ -42,12 +48,33 @@ def main():
     except Exception:
         pass
 
+    # 前方测距感测器（只有 RoboMaster TT 装上扩展模组才有）。
+    # main.py 往前飞之前会靠它确认前方距离，读不到就会拒绝往前飞。
+    front_ok = False
+    try:
+        # query_expansion skips the "unknown command: keepalive" noise packet this drone
+        # sends before every real expansion reply.
+        response = str(query_expansion(tello, "EXT tof?", "tof") or "no tof reply").strip()
+        parts = response.split()
+        if len(parts) == 2 and parts[0] == "tof" and parts[1].isdigit():
+            front_ok = True
+            mm = int(parts[1])
+            note = "前方没有障碍物（超出量程）" if mm >= 8000 else "用手挡在前面，数字应该会变小"
+            print(f"   前方测距 : {mm // 10} cm（{note}）")
+        else:
+            print(f"   前方测距 : 读不到（无人机回传: {response!r}）")
+    except Exception as e:
+        print(f"   前方测距 : 读不到（{e}）")
+
     battery = tello.get_battery()
     print("\n3/3 结果：")
     if battery < 20:
         print(f"   ⚠️ 电量只有 {battery}%，Tello 低于约 10% 会拒绝起飞，建议先充电。")
     else:
         print("   ✅ 一切正常，可以准备第一次试飞。")
+    if not front_ok:
+        print("   ⚠️ 读不到前方测距感测器，main.py 会拒绝所有“往前飞”的指令。")
+        print("      → 确认扩展模组已装好并接上，或把 config.py 的 REQUIRE_FRONT_SENSOR 改为 False。")
 
     tello.end()
 
