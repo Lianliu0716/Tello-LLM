@@ -1,5 +1,6 @@
 import json
 import logging
+import socket
 import traceback
 import os
 import re
@@ -49,6 +50,43 @@ for proxy in ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY']:
 # command are never sent at the same time and cannot read each other's reply.
 drone_lock = threading.Lock()
 
+# Cap Gemini conversation history to the most recent items (~2-3 turns) so latency stays flat.
+MAX_GEMINI_HISTORY = 8
+GEMINI_TIMEOUT_MS = 12_000  # Minimum allowed by Gemini API is 10s; 12s prevents hanging on mobile networks
+
+
+def send_udp_direct(command: str, repeats: int = 3):
+    """
+    Send a raw SDK command ('land' or 'emergency') directly over UDP to TELLO_IP:8889,
+    bypassing djitellopy and drone_lock for guaranteed fast safety shutdown.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for _ in range(repeats):
+            sock.sendto(command.encode("utf-8"), (TELLO_IP, 8889))
+            time.sleep(0.05)
+    except OSError as e:
+        logging.error(f"Direct UDP '{command}' failed: {e}")
+    finally:
+        sock.close()
+
+
+def trim_gemini_history(contents: list, max_items: int = MAX_GEMINI_HISTORY) -> list:
+    """Keep only the most recent turns, always starting on a clean non-tool user turn."""
+    if len(contents) <= max_items:
+        return contents
+    trimmed = contents[-max_items:]
+    while trimmed:
+        first = trimmed[0]
+        is_func_resp = any(
+            getattr(p, 'function_response', None) is not None
+            for p in (first.parts or [])
+        )
+        if first.role == 'user' and not is_func_resp:
+            break
+        trimmed.pop(0)
+    return trimmed
+
 
 def keepalive_loop(tello, stop_event: threading.Event):
     """
@@ -68,10 +106,16 @@ def keepalive_loop(tello, stop_event: threading.Event):
         with drone_lock:
             if stop_event.is_set() or not tello.is_flying:
                 continue
-            # Temporarily raise djitellopy's log level so the console is not flooded with a
-            # "Send command / Response" pair every few seconds.
+            # Temporarily raise djitellopy's log level and shrink timeout/retries so a
+            # dropped keepalive packet holds drone_lock for at most ~2s (not 4 x 15s = 60s).
             previous_level = tello_logger.level
+            previous_timeout = getattr(tello, "RESPONSE_TIMEOUT", None)
+            previous_retry = getattr(tello, "retry_count", None)
             tello_logger.setLevel(logging.WARNING)
+            if previous_timeout is not None:
+                tello.RESPONSE_TIMEOUT = 2
+            if previous_retry is not None:
+                tello.retry_count = 0
             try:
                 tello.send_read_command("battery?")
                 failures = 0
@@ -81,6 +125,10 @@ def keepalive_loop(tello, stop_event: threading.Event):
                 if failures == 1 or failures % 5 == 0:
                     logging.warning(f"Keepalive query failed (attempt {failures}): {e}")
             finally:
+                if previous_timeout is not None:
+                    tello.RESPONSE_TIMEOUT = previous_timeout
+                if previous_retry is not None:
+                    tello.retry_count = previous_retry
                 tello_logger.setLevel(previous_level)
 
 
@@ -88,14 +136,28 @@ def keepalive_loop(tello, stop_event: threading.Event):
 # naming any other attribute of DroneTools (for example a private helper) would be executed.
 ALLOWED_TOOLS = {tool['function']['name'] for tool in tools_definitions}
 
-# Spellings of the rotation direction accepted by the direct-command parser.
+# Spellings of movement and rotation directions accepted by the direct-command parser.
+MOVE_DIRECTION_ALIASES = {
+    'forward': 'forward',
+    'forwards': 'forward',
+    'ahead': 'forward',
+    'back': 'back',
+    'backward': 'back',
+    'backwards': 'back',
+    'left': 'left',
+    'right': 'right',
+    'up': 'up',
+    'down': 'down',
+}
 ROTATE_DIRECTION_ALIASES = {
     'clockwise': 'clockwise',
     'cw': 'clockwise',
+    'right': 'clockwise',
     'counter_clockwise': 'counter_clockwise',
     'counterclockwise': 'counter_clockwise',
     'counter-clockwise': 'counter_clockwise',
     'ccw': 'counter_clockwise',
+    'left': 'counter_clockwise',
 }
 UNIT_WORDS = {'cm', 'deg', 'degree', 'degrees', '°'}
 
@@ -106,10 +168,12 @@ def normalize_direct_command(parts: list) -> list:
     directly instead of being handed to the (much slower) LLM.
 
     Accepted variations: "rotate counter clockwise 90" (two words), "rotate cw 90" /
-    "rotate ccw 90", a trailing unit word ("move left 30 cm"), and a unit glued to the
-    number ("30cm", "90°").
+    "rotate ccw 90" / "rotate left 90" / "rotate right 90", "move backward 30",
+    a trailing unit word ("move left 30 cm"), and a unit glued to the number ("30cm", "90°").
     """
     parts = list(parts)
+    if parts[0] == 'move' and len(parts) >= 2:
+        parts[1] = MOVE_DIRECTION_ALIASES.get(parts[1], parts[1])
     if parts[0] == 'rotate':
         if len(parts) >= 3 and parts[1] == 'counter' and parts[2] == 'clockwise':
             parts[1:3] = ['counter_clockwise']
@@ -176,13 +240,16 @@ def discard_typed_ahead_input():
 SYSTEM_PROMPT = (
     'You are a professional drone control assistant. You receive either typed text or spoken audio '
     'instructions from the user and call the appropriate tools to accurately control the drone. '
-    'Safety rules: '
+    'Safety & execution rules: '
     '1) Only call flight tools when the user\'s intent is clear and unambiguous. If a command is vague '
     '(such as just "go"), conversational chatter, unclear audio, or background noise, do NOT call any tool; '
     'briefly ask the user to clarify. '
-    '2) Only call emergency_stop if the user explicitly says "emergency stop" or "kill motors"; '
+    '2) Multi-step commands: If the user asks for multiple actions in one instruction (e.g., "move right 30 '
+    'and then move up 30", or "take off and turn right 90 degrees"), you MUST emit ALL matching tool calls '
+    'in exact order in the SAME single response—do not wait for another turn. '
+    '3) Only call emergency_stop if the user explicitly says "emergency stop" or "kill motors"; '
     'for normal stopping or landing, use land. '
-    '3) Keep responses concise.'
+    '4) Keep responses concise.'
 )
 
 
@@ -273,7 +340,13 @@ def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[
     if command in ("move", "rotate"):
         parts = normalize_direct_command(parts)
     try:
-        if command in ["takeoff", "land", "get_battery", "emergency_stop"]:
+        if command in ["x", "!", "estop", "emergency", "kill", "emergency_stop"]:
+            if len(parts) == 1:
+                return drone_tools.emergency_stop()
+        if command in ["l", "land"]:
+            if len(parts) == 1:
+                return drone_tools.land()
+        if command in ["takeoff", "get_battery"]:
             if len(parts) == 1:
                 tool_func = getattr(drone_tools, command)
                 return tool_func()
@@ -330,6 +403,7 @@ def main():
     video_streamer = None
     gemini_client = None
     keepalive_stop = threading.Event()
+    may_be_airborne = False
     if USE_REAL_DRONE:
         logging.info("--- Mode: Real Drone ---")
     else:
@@ -373,15 +447,20 @@ def main():
         if LLM_PROVIDER == "gemini":
             if not os.environ.get("GEMINI_API_KEY"):
                 logging.error("GEMINI_API_KEY not found. Please check your .env file.")
-            gemini_client = genai.Client()
+            http_kwargs = {"timeout": GEMINI_TIMEOUT_MS}
+            if hasattr(types, "HttpRetryOptions"):
+                # Disable silent exponential-backoff retries (default 5 attempts can freeze
+                # the terminal for 30-60s on a 429 rate limit or momentary signal drop).
+                http_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+            gemini_client = genai.Client(http_options=types.HttpOptions(**http_kwargs))
             gemini_tools_text = build_gemini_tools(include_transcript=False)
             gemini_tools_voice = build_gemini_tools(include_transcript=True)
 
         voice_enabled = ENABLE_VOICE and LLM_PROVIDER == "gemini"
         prompt_label = (
-            ">>> Enter command (press [Enter] to speak, 'quit' to exit): "
+            ">>> Command ([Enter]=speak | l=land | x=E-STOP | quit): "
             if voice_enabled
-            else ">>> Enter command (type 'quit' to exit): "
+            else ">>> Command (l=land | x=E-STOP | quit): "
         )
 
         # --- Main interactive loop ---
@@ -395,14 +474,51 @@ def main():
             if not prompt.strip():
                 if not voice_enabled:
                     continue
-                audio_bytes = record_voice_wav(sample_rate=VOICE_SAMPLE_RATE)
-                if not audio_bytes:
+                audio_bytes, override_text = record_voice_wav(sample_rate=VOICE_SAMPLE_RATE)
+                if override_text:
+                    prompt = override_text
+                    if prompt.strip().lower() in ['quit', 'exit']:
+                        break
+                elif not audio_bytes:
                     continue
-            else:
+
+            if audio_bytes is None:
                 direct_result = None
-                if not ALWAYS_USE_LLM:
+                cleaned = prompt.strip().lower()
+                # Emergency stop and single-key land always bypass the LLM for safety.
+                if cleaned in ["x", "!", "estop", "emergency", "kill", "emergency_stop"]:
+                    if USE_REAL_DRONE:
+                        send_udp_direct("emergency", repeats=3)
+                        tello.is_flying = False
+                        may_be_airborne = False
+                        direct_result = "Emergency stop sent directly! All motors shut off."
+                    else:
+                        with drone_lock:
+                            direct_result = drone_tools.emergency_stop()
+                            may_be_airborne = False
+                elif cleaned == "l":
+                    acquired = drone_lock.acquire(timeout=0.5)
+                    try:
+                        if acquired:
+                            direct_result = drone_tools.land()
+                        elif USE_REAL_DRONE:
+                            send_udp_direct("land", repeats=3)
+                            tello.is_flying = False
+                            direct_result = "Drone lock busy; sent direct UDP 'land'."
+                        else:
+                            direct_result = drone_tools.land()
+                        if not tello.is_flying:
+                            may_be_airborne = False
+                    finally:
+                        if acquired:
+                            drone_lock.release()
+                elif not ALWAYS_USE_LLM:
+                    if cleaned == "takeoff":
+                        may_be_airborne = True
                     with drone_lock:
                         direct_result = try_direct_command_execution(prompt, drone_tools)
+                    if cleaned in ["land", "emergency_stop"] and not tello.is_flying:
+                        may_be_airborne = False
 
                 if direct_result:
                     logging.info(f"Direct command result: {direct_result}")
@@ -419,6 +535,7 @@ def main():
                                 parts=[types.Part.from_text(text=direct_result)],
                             )
                         )
+                        gemini_contents = trim_gemini_history(gemini_contents)
                     continue
 
                 logging.info("Not a direct command; forwarding to LLM...")
@@ -445,6 +562,7 @@ def main():
                             parts=[types.Part.from_text(text=prompt)],
                         )
                         active_tools = gemini_tools_text
+                    gemini_contents = trim_gemini_history(gemini_contents)
                     gemini_contents.append(user_content)
                     started = time.time()
                     try:
@@ -482,8 +600,16 @@ def main():
                             parts=[types.Part.from_text(text=placeholder)],
                         )
 
-                    if response.candidates and response.candidates[0].content:
+                    has_model_content = bool(
+                        response.candidates
+                        and response.candidates[0].content
+                        and response.candidates[0].content.parts
+                    )
+                    if has_model_content:
                         gemini_contents.append(response.candidates[0].content)
+                    else:
+                        # Keep user/model turns balanced if the model returned an empty candidate.
+                        gemini_contents.pop()
 
                     CYAN = '\033[96m'
                     YELLOW = '\033[93m'
@@ -506,16 +632,47 @@ def main():
 
                     tool_parts = []
                     result_summaries = []
-                    for func_name, args in parsed_calls:
+                    aborted_remaining = False
+                    for idx, (func_name, args) in enumerate(parsed_calls):
+                        if aborted_remaining:
+                            result = f"Skipped '{func_name}' because a previous step failed."
+                            logging.warning(result)
+                            result_summaries.append(result)
+                            tool_parts.append(
+                                types.Part.from_function_response(
+                                    name=func_name,
+                                    response={'result': result},
+                                )
+                            )
+                            continue
+
+                        if idx > 0:
+                            # Brief pause between chained actions so Tello finishes stabilizing.
+                            time.sleep(0.5)
+
                         logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
                         if func_name in ALLOWED_TOOLS:
                             tool_func = getattr(drone_tools, func_name)
-                            with drone_lock:
-                                result = tool_func(**args)
-                            logging.info(f"Tool result: {result}")
+                            if func_name == "takeoff":
+                                may_be_airborne = True
+                            try:
+                                with drone_lock:
+                                    result = tool_func(**args)
+                                logging.info(f"Tool result: {result}")
+                                if func_name in ["land", "emergency_stop"] and not tello.is_flying:
+                                    may_be_airborne = False
+                            except TypeError as te:
+                                result = f"Error: invalid arguments for '{func_name}': {te}"
+                                logging.error(result)
                         else:
                             result = f"Error: unknown tool '{func_name}'."
                             logging.error(f"Error: LLM attempted to call unknown tool '{func_name}'")
+
+                        lower_res = result.lower()
+                        if ("failed" in lower_res or "refused" in lower_res
+                                or lower_res.startswith("error")):
+                            aborted_remaining = True
+
                         result_summaries.append(result)
                         tool_parts.append(
                             types.Part.from_function_response(
@@ -533,6 +690,7 @@ def main():
                             parts=[types.Part.from_text(text=" ".join(result_summaries))],
                         )
                     )
+                    gemini_contents = trim_gemini_history(gemini_contents)
 
                 else:
                     messages.append({'role': 'user', 'content': prompt})
@@ -584,18 +742,39 @@ def main():
     finally:
         logging.info("Running cleanup...")
         keepalive_stop.set()
-        if video_streamer and video_streamer.running:
-            video_streamer.stop()
 
-        if USE_REAL_DRONE and 'tello' in locals() and tello.is_flying:
-            logging.warning("Drone is still airborne; executing auto-land...")
-            # Hold the lock so the landing cannot collide with a keepalive query still in progress.
-            with drone_lock:
+        # ALWAYS land or emergency-stop the real drone FIRST, before stopping video_streamer
+        # or closing clients, so a second Ctrl+C can never skip landing.
+        if USE_REAL_DRONE and 'tello' in locals() and (tello.is_flying or may_be_airborne):
+            logging.warning(
+                "Drone may still be airborne; landing now (press Ctrl+C again for instant E-STOP)..."
+            )
+            try:
+                acquired = drone_lock.acquire(timeout=0.5)
                 try:
-                    tello.land()
-                except Exception as e:
-                    logging.error(f"Auto-land failed, attempting emergency stop: {e}")
-                    tello.emergency()
+                    if acquired:
+                        tello.land()
+                    else:
+                        logging.warning("Drone lock busy; sending direct UDP 'land'...")
+                        send_udp_direct("land", repeats=3)
+                    tello.is_flying = False
+                finally:
+                    if acquired:
+                        drone_lock.release()
+            except KeyboardInterrupt:
+                logging.critical("Second Ctrl+C received! Firing direct UDP emergency stop!")
+                send_udp_direct("emergency", repeats=3)
+                tello.is_flying = False
+            except Exception as e:
+                logging.error(f"Auto-land failed ({e}); firing direct UDP emergency stop!")
+                send_udp_direct("emergency", repeats=3)
+                tello.is_flying = False
+
+        try:
+            if video_streamer and video_streamer.running:
+                video_streamer.stop()
+        except KeyboardInterrupt:
+            pass
 
         if 'tello' in locals():
             try:

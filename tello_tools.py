@@ -115,6 +115,9 @@ class DroneTools:
         :param distance_cm: Distance in cm, must be between 20 and MAX_MOVE_CM (see config.py).
         Forward moves check the front distance sensor first and are refused if clearance is insufficient.
         """
+        direction = {'backward': 'back', 'backwards': 'back', 'forwards': 'forward'}.get(
+            str(direction).strip().lower(), direction
+        )
         if direction not in ['forward', 'back', 'left', 'right', 'up', 'down']:
             return f"Error: invalid direction '{direction}'."
         # LLMs occasionally pass numeric arguments as strings or floats; coerce safely to int.
@@ -229,6 +232,7 @@ class DroneTools:
         """Immediately stops all motors of the drone. Use only in an emergency."""
         try:
             self.tello.emergency()
+            self.tello.is_flying = False
             return "Emergency stop activated! All motors shut off."
         except Exception as e:
             logging.error(f"Error during emergency stop: {e}")
