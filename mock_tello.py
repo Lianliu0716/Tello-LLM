@@ -2,24 +2,26 @@ import logging
 import time
 import numpy as np
 
+
 class MockFrameReader:
-    """模拟 djitellopy 的 FrameReader，总是返回一个黑色的图像。"""
+    """Mock replacement for djitellopy's FrameReader that always returns a black frame."""
     def __init__(self):
-        # 创建一个 960x720 的黑色图像 (Tello的标准分辨率)
+        # Create a 960x720 black frame (standard Tello resolution)
         self.frame = np.zeros((720, 960, 3), dtype=np.uint8)
+
 
 class MockTello:
     """
-    一个模拟的 Tello 类，用于在没有真实无人机时进行调试。
-    它实现了 djitellopy.Tello 的关键方法，但只在控制台打印日志。
+    Simulated Tello drone class for debugging without real hardware.
+    Implements the key djitellopy.Tello methods and logs actions to the console.
     """
     def __init__(self):
         self.is_flying = False
         self.speed = 10
         self.battery = 100
         self.stream_on = False
-        # 模拟前方障碍物的距离（毫米）。8190 表示前方没有障碍物（超出量程）。
-        # 调试时可以改小（例如 600）来测试“前方距离不够，拒绝往前飞”。
+        # Simulated front obstacle distance in millimeters. 8190 means no obstacle in range.
+        # Lower this value (e.g. 600) while debugging to test forward-clearance refusal.
         self.front_tof_mm = 8190
         logging.info("--- MOCK TELLO INITIALIZED ---")
 
@@ -60,7 +62,7 @@ class MockTello:
     def rotate_clockwise(self, x):
         logging.info(f"SIMULATOR: Rotate clockwise for {x} degrees.")
 
-    def rotate_counterclockwise(self, x):
+    def rotate_counter_clockwise(self, x):
         logging.info(f"SIMULATOR: Rotate counter-clockwise for {x} degrees.")
 
     def set_speed(self, x):

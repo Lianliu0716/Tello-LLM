@@ -1,4 +1,3 @@
-import ollama
 import json
 import logging
 import traceback
@@ -9,30 +8,42 @@ import time
 import threading
 from typing import Union
 
-from config import (LLM_MODEL, LLM_THINK, LLM_KEEP_ALIVE, TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM,
-                    USE_REAL_DRONE, ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP)
+from config import (LLM_PROVIDER, GEMINI_MODEL, LLM_MODEL, LLM_THINK, LLM_KEEP_ALIVE,
+                    TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE,
+                    ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP,
+                    ENABLE_VOICE, VOICE_SAMPLE_RATE)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
+from voice_input import record_voice_wav
 
-# --- 根据配置选择导入 Tello 或 MockTello ---
+if LLM_PROVIDER == "gemini":
+    from dotenv import load_dotenv
+    from google import genai
+    from google.genai import types
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+else:
+    import ollama
+
+# --- Select real Tello or MockTello based on config ---
 if USE_REAL_DRONE:
     from djitellopy import Tello
 else:
-    from mock_tello import MockTello as Tello 
+    from mock_tello import MockTello as Tello
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 # djitellopy prints every message through its own handler and then passes it on to the root
 # logger configured above, so each line appeared twice. Keep only djitellopy's own output.
 logging.getLogger('djitellopy').propagate = False
-# The HTTP client used by ollama logs one line per request; that is noise here.
+# The HTTP client used by ollama / google-genai logs one line per request; that is noise here.
 logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpx2').setLevel(logging.WARNING)
 
-# 清空代理
+# Clear proxy environment variables
 for proxy in ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY']:
     if proxy in os.environ:
         os.environ[proxy] = ''
-        
+
 
 # Every command sent to the drone must hold this lock, so that a keepalive query and a flight
 # command are never sent at the same time and cannot read each other's reply.
@@ -115,7 +126,7 @@ def normalize_direct_command(parts: list) -> list:
 
 def extract_tool_calls(message) -> list:
     """
-    Return the tool calls contained in an LLM reply as (name, arguments) pairs.
+    Return the tool calls contained in an Ollama LLM reply as (name, arguments) pairs.
 
     Normally they arrive in the structured `tool_calls` field. With thinking turned off,
     qwen3 often writes the call as JSON text in the message content instead, e.g.
@@ -162,12 +173,73 @@ def discard_typed_ahead_input():
         pass
 
 
-SYSTEM_PROMPT = '你是一个专业的无人机控制助手。根据用户的指令，调用合适的工具来精确控制无人机。你的回答应该简洁并确认执行的动作。'
+SYSTEM_PROMPT = (
+    'You are a professional drone control assistant. You receive either typed text or spoken audio '
+    'instructions from the user and call the appropriate tools to accurately control the drone. '
+    'Safety rules: '
+    '1) Only call flight tools when the user\'s intent is clear and unambiguous. If a command is vague '
+    '(such as just "go"), conversational chatter, unclear audio, or background noise, do NOT call any tool; '
+    'briefly ask the user to clarify. '
+    '2) Only call emergency_stop if the user explicitly says "emergency stop" or "kill motors"; '
+    'for normal stopping or landing, use land. '
+    '3) Keep responses concise.'
+)
+
+
+def extract_gemini_text(response) -> str:
+    """Safely extract text parts from a Gemini response without triggering non-text part warnings."""
+    if not response.candidates or not response.candidates[0].content:
+        return ""
+    texts = [
+        part.text.strip()
+        for part in (response.candidates[0].content.parts or [])
+        if getattr(part, 'text', None)
+    ]
+    return " ".join(t for t in texts if t)
+
+
+def build_gemini_tools(include_transcript: bool = False):
+    """
+    Convert tools_definitions from llm_tools.py into Gemini FunctionDeclaration objects.
+
+    When include_transcript=True (used for voice inputs), each tool declaration adds a
+    required `transcript` string field so Gemini reliably returns the verbatim speech
+    transcription in the same single API call without adding extra latency.
+    """
+    declarations = []
+    for item in tools_definitions:
+        fn = item['function']
+        orig_params = fn.get('parameters') or {}
+        properties = dict(orig_params.get('properties') or {})
+        required = list(orig_params.get('required') or [])
+
+        if include_transcript:
+            properties['transcript'] = {
+                'type': 'string',
+                'description': 'Exact verbatim transcription of what the user said in the audio.',
+            }
+            if 'transcript' not in required:
+                required.append('transcript')
+
+        kwargs = {'name': fn['name'], 'description': fn['description']}
+        if properties:
+            params_schema = {'type': 'object', 'properties': properties}
+            if required:
+                params_schema['required'] = required
+            kwargs['parameters_json_schema'] = params_schema
+        declarations.append(types.FunctionDeclaration(**kwargs))
+    return [types.Tool(function_declarations=declarations)]
+
+
+def format_tool_call(func_name: str, args: dict) -> str:
+    """Format a tool invocation cleanly for console display, e.g. move(direction='right', distance_cm=20)."""
+    arg_str = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    return f"{func_name}({arg_str})"
 
 
 def warm_up_llm():
     """
-    Get the model ready before the first command needs it.
+    Get the local Ollama model ready before the first command needs it.
 
     The first request after a pause took about 7 seconds, while the drone hovered and
     waited: the model had to be loaded into memory and had to read the system prompt and
@@ -175,12 +247,14 @@ def warm_up_llm():
     system prompt and tools pays both costs at startup instead. Its answer is discarded and
     no tool is executed. LLM_KEEP_ALIVE keeps the model loaded between commands.
     """
+    if LLM_PROVIDER != "ollama":
+        return
     try:
         started = time.time()
         ollama.chat(
             model=LLM_MODEL,
             messages=[{'role': 'system', 'content': SYSTEM_PROMPT},
-                      {'role': 'user', 'content': '电量'}],
+                      {'role': 'user', 'content': 'battery'}],
             tools=tools_definitions,
             think=LLM_THINK,
             keep_alive=LLM_KEEP_ALIVE
@@ -204,7 +278,7 @@ def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[
                 tool_func = getattr(drone_tools, command)
                 return tool_func()
             else:
-                logging.warning(f"指令 '{command}' 不需要参数。")
+                logging.warning(f"Command '{command}' takes no arguments.")
                 return None
         elif command == "move":
             if len(parts) == 3:
@@ -212,7 +286,7 @@ def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[
                 distance = int(parts[2])
                 return drone_tools.move(direction, distance)
             else:
-                logging.warning("Move 指令格式错误，应为: move <direction> <distance>")
+                logging.warning("Invalid move syntax. Expected: move <direction> <distance>")
                 return None
         elif command == "rotate":
             if len(parts) == 3:
@@ -220,34 +294,33 @@ def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[
                 degrees = int(parts[2])
                 return drone_tools.rotate(direction, degrees)
             else:
-                logging.warning("Rotate 指令格式错误，应为: rotate <direction> <degrees>")
+                logging.warning("Invalid rotate syntax. Expected: rotate <direction> <degrees>")
                 return None
         else:
             return None
     except (ValueError, IndexError) as e:
-        logging.warning(f"直接指令解析失败: {e}. 将交由LLM处理。")
+        logging.warning(f"Direct command parsing failed: {e}. Falling back to LLM.")
         return None
 
 
 def log_token_rate(response: dict, call_description: str):
-    """从Ollama响应中计算并记录token生成速率。"""
+    """Compute and log token generation speed from an Ollama response."""
     try:
         if 'eval_count' in response and 'eval_duration' in response and response['eval_duration'] > 0:
             eval_count = response['eval_count']
-            duration_s = response['eval_duration'] / 1_000_000_000  
+            duration_s = response['eval_duration'] / 1_000_000_000
             tokens_per_second = eval_count / duration_s
-            # ANSI escape codes for colors
             GREEN = '\033[92m'
             ENDC = '\033[0m'
-            
-            logging.info(f"{GREEN}LLM 性能 ({call_description}): "
+
+            logging.info(f"{GREEN}LLM performance ({call_description}): "
                          f"{eval_count} tokens in {duration_s:.2f}s "
                          f"-> {tokens_per_second:.2f} tokens/s{ENDC}")
         else:
-            logging.info(f"LLM 性能 ({call_description}): 无法获取速率统计。")
-            
+            logging.info(f"LLM performance ({call_description}): token rate unavailable.")
+
     except Exception as e:
-        logging.warning(f"计算 token 速率时出错: {e}")
+        logging.warning(f"Failed to calculate token rate: {e}")
 
 
 def main():
@@ -255,121 +328,275 @@ def main():
     # addresses); the simulator needs no address.
     tello = Tello(host=TELLO_IP) if USE_REAL_DRONE else Tello()
     video_streamer = None
+    gemini_client = None
     keepalive_stop = threading.Event()
     if USE_REAL_DRONE:
-        logging.info("--- 运行模式: 真实无人机 ---")
+        logging.info("--- Mode: Real Drone ---")
     else:
-        logging.info("--- 运行模式: 模拟器调试 ---")
+        logging.info("--- Mode: Simulator ---")
     if not ALWAYS_USE_LLM:
-        logging.info("--- 指令模式: 混合模式 (优先直接执行) ---")
+        logging.info("--- Input Mode: Hybrid (direct commands first) ---")
     else:
-        logging.info("--- 指令模式: LLM模式 (所有指令经由大模型) ---")
-        
+        logging.info("--- Input Mode: LLM Only (all inputs sent to LLM) ---")
+    if LLM_PROVIDER == "gemini":
+        logging.info(f"--- LLM Backend: Gemini ({GEMINI_MODEL}) ---")
+        if ENABLE_VOICE:
+            logging.info("--- Voice Input: Enabled (press [Enter] on an empty line to speak) ---")
+    else:
+        logging.info(f"--- LLM Backend: Ollama ({LLM_MODEL}) ---")
+
     try:
-        logging.info("正在连接到 Tello 无人机...")
+        logging.info("Connecting to Tello drone...")
         tello.connect()
         tello.set_speed(30)
         if USE_REAL_DRONE:
             tello.RESPONSE_TIMEOUT = TELLO_COMMAND_TIMEOUT
-        logging.info("连接成功！")
-        logging.info(f"无人机电量: {tello.get_battery()}%")
+        logging.info("Connected successfully!")
+        logging.info(f"Drone battery: {tello.get_battery()}%")
         tello.streamon()
         video_streamer = VideoStreamer(tello)
         video_streamer.start()
         if SHOW_VIDEO_STREAM:
-            logging.info("视频流已启动。在弹出的窗口中按 'q' 键可随时退出程序。")
+            logging.info("Video stream started. Press 'q' in the video window to quit.")
         else:
-            logging.info("视频流处理已在后台启动（不显示画面）。")
+            logging.info("Video stream running in background (display disabled).")
         drone_tools = DroneTools(tello)
         threading.Thread(target=keepalive_loop, args=(tello, keepalive_stop), daemon=True).start()
-        # Load the model in the background so the prompt is available immediately.
+        # Load the Ollama model in the background so the prompt is available immediately.
         threading.Thread(target=warm_up_llm, daemon=True).start()
         logging.info(f"Keepalive started: querying the drone every {KEEPALIVE_INTERVAL}s while flying, "
-                     "to prevent the automatic landing after 15s without a command.")
+                     "to prevent automatic landing after 15s without a command.")
         messages = [{'role': 'system', 'content': SYSTEM_PROMPT}]
+        gemini_tools_text = None
+        gemini_tools_voice = None
+        gemini_contents = []
+        if LLM_PROVIDER == "gemini":
+            if not os.environ.get("GEMINI_API_KEY"):
+                logging.error("GEMINI_API_KEY not found. Please check your .env file.")
+            gemini_client = genai.Client()
+            gemini_tools_text = build_gemini_tools(include_transcript=False)
+            gemini_tools_voice = build_gemini_tools(include_transcript=True)
 
-        # --- 主交互循环 ---
+        voice_enabled = ENABLE_VOICE and LLM_PROVIDER == "gemini"
+        prompt_label = (
+            ">>> Enter command (press [Enter] to speak, 'quit' to exit): "
+            if voice_enabled
+            else ">>> Enter command (type 'quit' to exit): "
+        )
+
+        # --- Main interactive loop ---
         while video_streamer.running:
             discard_typed_ahead_input()
-            prompt = input(">>> 请输入指令 (输入 'quit' 退出): ")
-            if prompt.lower() in ['quit', 'exit']:
+            prompt = input(prompt_label)
+            if prompt.strip().lower() in ['quit', 'exit']:
                 break
-            
-            direct_result = None
-            if not ALWAYS_USE_LLM:
-                with drone_lock:
-                    direct_result = try_direct_command_execution(prompt, drone_tools)
-            
-            if direct_result:
-                logging.info(f"直接指令执行结果: {direct_result}")
-                continue
-            
-            logging.info("指令无法直接解析，转交LLM处理...")
-            messages.append({'role': 'user', 'content': prompt})
 
-            try:
-                # 调用Ollama LLM
-                response = ollama.chat(
-                    model=LLM_MODEL,
-                    messages=messages,
-                    tools=tools_definitions,
-                    think=LLM_THINK,
-                    keep_alive=LLM_KEEP_ALIVE
-                )
-                log_token_rate(response, "工具决策")
+            audio_bytes = None
+            if not prompt.strip():
+                if not voice_enabled:
+                    continue
+                audio_bytes = record_voice_wav(sample_rate=VOICE_SAMPLE_RATE)
+                if not audio_bytes:
+                    continue
+            else:
+                direct_result = None
+                if not ALWAYS_USE_LLM:
+                    with drone_lock:
+                        direct_result = try_direct_command_execution(prompt, drone_tools)
 
-                response_message = response['message']
-                messages.append(response_message)
-
-                tool_calls = extract_tool_calls(response_message)
-                if not tool_calls:
-                    logging.info(f"LLM: {response_message['content']}")
+                if direct_result:
+                    logging.info(f"Direct command result: {direct_result}")
+                    if LLM_PROVIDER == "gemini":
+                        gemini_contents.append(
+                            types.Content(
+                                role='user',
+                                parts=[types.Part.from_text(text=f"[Direct command] {prompt.strip()}")],
+                            )
+                        )
+                        gemini_contents.append(
+                            types.Content(
+                                role='model',
+                                parts=[types.Part.from_text(text=direct_result)],
+                            )
+                        )
                     continue
 
-                # 执行工具调用
-                for func_name, args in tool_calls:
-                    logging.info(f"LLM 正在尝试调用工具: `{func_name}` 参数: {args}")
-                    if func_name in ALLOWED_TOOLS:
-                        tool_func = getattr(drone_tools, func_name)
-                        with drone_lock:
-                            result = tool_func(**args)
-                        logging.info(f"工具执行结果: {result}")
-                        messages.append({'role': 'tool', 'content': result})
-                    else:
-                        logging.error(f"错误: LLM 尝试调用一个不存在的工具 '{func_name}'")
-                        messages.append({
-                            'role': 'tool',
-                            'content': f"错误: 工具 '{func_name}' 不存在。"
-                        })
+                logging.info("Not a direct command; forwarding to LLM...")
 
-                # 不再让LLM总结执行结果：动作已经完成，上面已直接打印工具执行结果，
-                # 省去一次LLM调用（约5秒）。工具结果仍保留在 messages 中供后续对话参考。
+            try:
+                if LLM_PROVIDER == "gemini":
+                    if audio_bytes is not None:
+                        user_content = types.Content(
+                            role='user',
+                            parts=[
+                                types.Part.from_bytes(data=audio_bytes, mime_type='audio/wav'),
+                                types.Part.from_text(
+                                    text='Listen to this spoken drone command. '
+                                         'If clear, call the matching tool(s) and put the exact words you heard in `transcript`. '
+                                         'If unclear, silent, or ambiguous, reply with `Transcript: "<what you heard>"` '
+                                         'and ask the user to repeat without calling any tool.'
+                                ),
+                            ],
+                        )
+                        active_tools = gemini_tools_voice
+                    else:
+                        user_content = types.Content(
+                            role='user',
+                            parts=[types.Part.from_text(text=prompt)],
+                        )
+                        active_tools = gemini_tools_text
+                    gemini_contents.append(user_content)
+                    started = time.time()
+                    try:
+                        response = gemini_client.models.generate_content(
+                            model=GEMINI_MODEL,
+                            contents=gemini_contents,
+                            config=types.GenerateContentConfig(
+                                system_instruction=SYSTEM_PROMPT,
+                                tools=active_tools,
+                                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                            ),
+                        )
+                    except Exception:
+                        gemini_contents.pop()
+                        raise
+
+                    logging.info(f"Gemini ({GEMINI_MODEL}) latency: {time.time() - started:.2f}s")
+
+                    # Extract voice transcript (if any) and clean args before displaying/executing.
+                    heard_text = None
+                    parsed_calls = []
+                    for fc in (response.function_calls or []):
+                        call_args = dict(fc.args or {})
+                        t_val = call_args.pop('transcript', None)
+                        if t_val and not heard_text:
+                            heard_text = str(t_val).strip()
+                        parsed_calls.append((fc.name, call_args))
+
+                    # Replace raw audio bytes in history with text so future turns stay small
+                    # and Gemini remembers what was spoken.
+                    if audio_bytes is not None:
+                        placeholder = f"[Voice] {heard_text}" if heard_text else "[Spoken voice command]"
+                        gemini_contents[-1] = types.Content(
+                            role='user',
+                            parts=[types.Part.from_text(text=placeholder)],
+                        )
+
+                    if response.candidates and response.candidates[0].content:
+                        gemini_contents.append(response.candidates[0].content)
+
+                    CYAN = '\033[96m'
+                    YELLOW = '\033[93m'
+                    ENDC = '\033[0m'
+
+                    if heard_text:
+                        print(f"{CYAN}[Voice -> Text] {heard_text}{ENDC}")
+
+                    reply_text = extract_gemini_text(response)
+                    if reply_text:
+                        print(f"{CYAN}[LLM] {reply_text}{ENDC}")
+
+                    if not parsed_calls:
+                        if not reply_text:
+                            logging.info("LLM returned no action or message.")
+                        continue
+
+                    cmd_summary = " -> ".join(format_tool_call(name, a) for name, a in parsed_calls)
+                    print(f"{YELLOW}[Generated Cmd] {cmd_summary}{ENDC}")
+
+                    tool_parts = []
+                    result_summaries = []
+                    for func_name, args in parsed_calls:
+                        logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
+                        if func_name in ALLOWED_TOOLS:
+                            tool_func = getattr(drone_tools, func_name)
+                            with drone_lock:
+                                result = tool_func(**args)
+                            logging.info(f"Tool result: {result}")
+                        else:
+                            result = f"Error: unknown tool '{func_name}'."
+                            logging.error(f"Error: LLM attempted to call unknown tool '{func_name}'")
+                        result_summaries.append(result)
+                        tool_parts.append(
+                            types.Part.from_function_response(
+                                name=func_name,
+                                response={'result': result},
+                            )
+                        )
+                    # Gemini API only accepts 'user' and 'model' roles (not 'tool').
+                    # Follow the function_response user turn with a concise model turn so
+                    # the next user command strictly alternates user -> model -> user.
+                    gemini_contents.append(types.Content(role='user', parts=tool_parts))
+                    gemini_contents.append(
+                        types.Content(
+                            role='model',
+                            parts=[types.Part.from_text(text=" ".join(result_summaries))],
+                        )
+                    )
+
+                else:
+                    messages.append({'role': 'user', 'content': prompt})
+                    response = ollama.chat(
+                        model=LLM_MODEL,
+                        messages=messages,
+                        tools=tools_definitions,
+                        think=LLM_THINK,
+                        keep_alive=LLM_KEEP_ALIVE
+                    )
+                    log_token_rate(response, "tool decision")
+
+                    response_message = response['message']
+                    messages.append(response_message)
+
+                    tool_calls = extract_tool_calls(response_message)
+                    if not tool_calls:
+                        logging.info(f"LLM: {response_message['content']}")
+                        continue
+
+                    for func_name, args in tool_calls:
+                        logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
+                        if func_name in ALLOWED_TOOLS:
+                            tool_func = getattr(drone_tools, func_name)
+                            with drone_lock:
+                                result = tool_func(**args)
+                            logging.info(f"Tool result: {result}")
+                            messages.append({'role': 'tool', 'content': result})
+                        else:
+                            logging.error(f"Error: LLM attempted to call unknown tool '{func_name}'")
+                            messages.append({
+                                'role': 'tool',
+                                'content': f"Error: unknown tool '{func_name}'."
+                            })
+
+                # Skip asking the LLM to summarize the tool result: the action is already
+                # complete and logged above, saving an extra round-trip. Tool outputs remain
+                # in the conversation history for follow-up turns.
 
             except Exception as e:
-                logging.error(f"与LLM交互或执行工具时出错: {e}")
+                logging.error(f"Error communicating with LLM or executing tool: {e}")
                 logging.error(traceback.format_exc())
 
     except (KeyboardInterrupt, SystemExit):
-        logging.info("程序被用户中断。")
+        logging.info("Program interrupted by user.")
     except Exception as e:
-        logging.critical(f"发生致命错误: {e}")
+        logging.critical(f"Fatal error: {e}")
         logging.critical(traceback.format_exc())
     finally:
-        logging.info("开始执行清理程序...")
+        logging.info("Running cleanup...")
         keepalive_stop.set()
         if video_streamer and video_streamer.running:
             video_streamer.stop()
 
         if USE_REAL_DRONE and 'tello' in locals() and tello.is_flying:
-            logging.warning("无人机仍在空中，正在执行自动降落...")
+            logging.warning("Drone is still airborne; executing auto-land...")
             # Hold the lock so the landing cannot collide with a keepalive query still in progress.
             with drone_lock:
                 try:
                     tello.land()
                 except Exception as e:
-                    logging.error(f"自动降落失败，尝试紧急停止: {e}")
+                    logging.error(f"Auto-land failed, attempting emergency stop: {e}")
                     tello.emergency()
-        
+
         if 'tello' in locals():
             try:
                 tello.streamoff()
@@ -380,7 +607,13 @@ def main():
                 # Stop djitellopy from retrying the same command when the object is destroyed.
                 tello.stream_on = False
 
-        logging.info("程序已安全退出。")
+        if gemini_client is not None:
+            try:
+                gemini_client.close()
+            except Exception:
+                pass
+
+        logging.info("Program exited safely.")
 
 
 if __name__ == "__main__":

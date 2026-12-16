@@ -10,7 +10,9 @@ Usage (drone powered on in router mode, computer on the same Wi-Fi network):
     python utils/find_drone.py                 # detect the computer's subnet automatically
     python utils/find_drone.py 192.168.178     # or give the first three octets by hand
 """
+import re
 import socket
+import subprocess
 import sys
 import time
 
@@ -19,7 +21,7 @@ WAIT_SECONDS = 3.0
 
 
 def local_ipv4_addresses():
-    """Return the IPv4 addresses this computer currently has (excluding 127.x)."""
+    """Return the IPv4 addresses this computer currently has (excluding 127.x and 169.254.x)."""
     addresses = set()
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -36,7 +38,18 @@ def local_ipv4_addresses():
         pass
     finally:
         probe.close()
-    return sorted(a for a in addresses if not a.startswith("127."))
+    # On macOS (e.g., Internet Sharing on bridge100 -> 192.168.2.x) or multi-NIC setups,
+    # inspect all active interfaces via ifconfig so secondary subnets are also discovered.
+    try:
+        out = subprocess.check_output(["ifconfig"], text=True, stderr=subprocess.DEVNULL)
+        for ip in re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", out):
+            addresses.add(ip)
+    except Exception:
+        pass
+    return sorted(
+        a for a in addresses
+        if not a.startswith("127.") and not a.startswith("169.254.")
+    )
 
 
 def scan(prefix: str):

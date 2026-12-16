@@ -5,7 +5,7 @@ from typing import Optional
 
 from config import MAX_MOVE_CM, REQUIRE_FRONT_SENSOR, FRONT_SAFETY_MARGIN_CM
 
-MIN_MOVE_CM = 20  # Tello 本身支持的最小移动距离
+MIN_MOVE_CM = 20  # Minimum movement distance supported by Tello hardware
 
 # How long to keep collecting reply packets after an expansion ("EXT") command, in seconds.
 EXPANSION_REPLY_WINDOW = 0.4
@@ -57,10 +57,11 @@ def query_expansion(tello, command: str, expected_prefix: str) -> Optional[str]:
     logging.warning(f"No '{expected_prefix}' reply to {command!r}; received: {replies!r}")
     return None
 
+
 class DroneTools:
     """
-    封装所有可供LLM调用的无人机控制工具。
-    每个公开方法都是一个独立的、原子性的工具。
+    Wraps all drone control tools callable by the LLM.
+    Each public method is an independent, atomic drone action.
     """
     def __init__(self, tello_instance):
         self.tello = tello_instance
@@ -76,6 +77,11 @@ class DroneTools:
             self.tello.is_flying = False
             return (f"{action} failed: the drone is on the ground with its motors stopped "
                     "(it may have landed by itself). Send 'takeoff' first.")
+        if 'not joystick' in text.lower():
+            return (f"{action} failed: Tello rejected the move ('error Not joystick'). "
+                    "This usually means the drone is already auto-landing (overheating / low battery), "
+                    "still busy finishing the previous move, or the room is too dark for downward "
+                    "visual positioning.")
         if isinstance(error, OSError):
             return (f"{action} failed: lost the network connection to the drone ({text}). "
                     "It may have powered off (overheating or low battery) or the Wi-Fi may have "
@@ -83,52 +89,45 @@ class DroneTools:
         return f"{action} failed: {text}"
 
     def takeoff(self) -> str:
-        """
-        命令无人机从地面起飞。
-        Commands the drone to take off from the ground.
-        """
+        """Commands the drone to take off from the ground."""
         try:
-            # Tello SDK的takeoff是阻塞的，成功或失败后才会返回
+            # Tello SDK's takeoff is blocking and returns only after succeeding or failing.
             self.tello.takeoff()
-            return "无人机已成功起飞。"
+            return "Drone took off successfully."
         except Exception as e:
-            logging.error(f"起飞时发生错误: {e}")
+            logging.error(f"Error during takeoff: {e}")
             return self._explain_failure("Takeoff", e)
 
     def land(self) -> str:
-        """
-        命令无人机在地面降落。
-        Commands the drone to land on the ground.
-        """
+        """Commands the drone to land on the ground."""
         try:
             self.tello.land()
-            return "无人机已成功降落。"
+            return "Drone landed successfully."
         except Exception as e:
-            logging.error(f"降落时发生错误: {e}")
+            logging.error(f"Error during landing: {e}")
             return self._explain_failure("Landing", e)
 
     def move(self, direction: str, distance_cm: int) -> str:
         """
-        朝指定方向移动特定距离。
         Moves the drone in a specific direction for a certain distance.
-        
-        :param direction: 移动方向, 必须是 ['forward', 'back', 'left', 'right', 'up', 'down'] 中的一个。
-        :param distance_cm: 移动距离（厘米）, 必须在 20 到 MAX_MOVE_CM（见 config.py）之间。
-        往前飞之前会先读取前方测距感测器，距离不够会拒绝执行。
+
+        :param direction: Must be one of ['forward', 'back', 'left', 'right', 'up', 'down'].
+        :param distance_cm: Distance in cm, must be between 20 and MAX_MOVE_CM (see config.py).
+        Forward moves check the front distance sensor first and are refused if clearance is insufficient.
         """
         if direction not in ['forward', 'back', 'left', 'right', 'up', 'down']:
-            return f"错误: 无效的方向 '{direction}'"
-        # LLM 有时会把数字给成字符串或小数，统一转成整数；转不了就拒绝
+            return f"Error: invalid direction '{direction}'."
+        # LLMs occasionally pass numeric arguments as strings or floats; coerce safely to int.
         try:
             if isinstance(distance_cm, bool):
                 raise ValueError
             distance_cm = int(float(distance_cm))
         except (TypeError, ValueError):
-            return f"错误: 无效的距离 '{distance_cm}'，必须是整数（厘米）。"
+            return f"Error: invalid distance '{distance_cm}'; must be an integer (cm)."
         if not MIN_MOVE_CM <= distance_cm <= MAX_MOVE_CM:
-            logging.warning(f"已拒绝移动指令: {direction} {distance_cm} cm 超出安全范围。")
-            return (f"已拒绝执行: 距离 {distance_cm} cm 超出安全范围。"
-                    f"单次移动必须在 {MIN_MOVE_CM} 到 {MAX_MOVE_CM} 厘米之间。")
+            logging.warning(f"Move refused: {direction} {distance_cm} cm exceeds safety limits.")
+            return (f"Refused: distance {distance_cm} cm is outside the safe range. "
+                    f"Single moves must be between {MIN_MOVE_CM} and {MAX_MOVE_CM} cm.")
 
         if direction == 'forward':
             refusal = self._check_front_clearance(distance_cm)
@@ -139,40 +138,39 @@ class DroneTools:
         try:
             move_func = getattr(self.tello, f"move_{direction}")
             move_func(distance_cm)
-            return f"已朝 {direction} 方向移动 {distance_cm} 厘米。"
+            return f"Moved {direction} by {distance_cm} cm."
         except Exception as e:
-            logging.error(f"向 {direction} 移动时发生错误: {e}")
+            logging.error(f"Error moving {direction}: {e}")
             return self._explain_failure("Move", e)
 
     def _read_front_distance_cm(self) -> Optional[int]:
         """
-        读取前方测距感测器的距离（厘米）。读不到时返回 None。
-        使用 Tello Talent (RoboMaster TT) 扩展模组的 `EXT tof?` 指令，回传格式为 "tof 1234"（毫米）。
-        前方没有障碍物（超出量程）时感测器会回传约 8190，属于正常读数。
+        Read the front ToF distance sensor in cm, or return None if unavailable.
+        Uses the RoboMaster TT expansion kit command `EXT tof?`, which replies "tof 1234" (mm).
+        A reading near 8190 mm indicates no obstacle within range and is normal.
         """
         try:
             response = query_expansion(self.tello, "EXT tof?", "tof")
         except Exception as e:
-            logging.warning(f"读取前方测距感测器失败: {e}")
+            logging.warning(f"Failed to read front distance sensor: {e}")
             return None
         if response is None:
             return None
         match = re.fullmatch(r"\s*tof\s+(\d+)\s*", str(response))
         if not match:
-            logging.warning(f"前方测距感测器回传无法解析: {response!r}")
+            logging.warning(f"Could not parse front distance sensor reply: {response!r}")
             return None
         return int(match.group(1)) // 10
 
     def _check_front_clearance(self, distance_cm: int) -> Optional[str]:
-        """往前飞之前检查前方距离。可以飞返回 None，否则返回拒绝原因。"""
+        """Check front clearance before flying forward. Returns None if safe, or a refusal reason."""
         front_cm = self._read_front_distance_cm()
         if front_cm is None:
             if REQUIRE_FRONT_SENSOR:
-                return ("已拒绝执行: 读不到前方测距感测器，无法确认前方是否安全，"
-                        "所以不往前飞。（一般的 Tello 没有前方感测器；"
-                        "若确定要在没有前方保护的情况下飞行，请把 config.py 的 "
-                        "REQUIRE_FRONT_SENSOR 改为 False。）")
-            logging.warning("读不到前方测距感测器，在没有前方避障保护的情况下往前飞。")
+                return ("Refused: front distance sensor could not be read, so forward flight "
+                        "is blocked for safety. (Standard Tello drones lack a front sensor; "
+                        "set REQUIRE_FRONT_SENSOR = False in config.py to fly without it.)")
+            logging.warning("Front distance sensor unavailable; flying forward without obstacle protection.")
             return None
         needed_cm = distance_cm + FRONT_SAFETY_MARGIN_CM
         # Show the reading every time, so it is visible that the check ran and what it saw.
@@ -185,54 +183,53 @@ class DroneTools:
             logging.info(f"Front distance sensor: obstacle at {front_cm} cm. "
                          f"Need {needed_cm} cm clear to fly forward {distance_cm} cm -> {verdict}.")
         if front_cm < needed_cm:
-            return (f"已拒绝执行: 前方障碍物距离只有 {front_cm} cm，"
-                    f"往前飞 {distance_cm} cm 至少需要 {needed_cm} cm"
-                    f"（含 {FRONT_SAFETY_MARGIN_CM} cm 安全距离）。")
+            return (f"Refused: front obstacle is only {front_cm} cm away; "
+                    f"moving forward {distance_cm} cm requires at least {needed_cm} cm "
+                    f"(including {FRONT_SAFETY_MARGIN_CM} cm safety margin).")
         return None
 
     def rotate(self, direction: str, degrees: int) -> str:
         """
-        顺时针或逆时针旋转无人机。
         Rotates the drone clockwise or counter-clockwise.
-        
-        :param direction: 旋转方向, 必须是 ['clockwise', 'counter_clockwise'] 中的一个。
-        :param degrees: 旋转角度（度）, 必须在 1 到 360 之间。
+
+        :param direction: Must be one of ['clockwise', 'counter_clockwise'].
+        :param degrees: Rotation angle in degrees, must be between 1 and 360.
         """
         if direction not in ['clockwise', 'counter_clockwise']:
-            return f"错误: 无效的旋转方向 '{direction}'"
+            return f"Error: invalid rotation direction '{direction}'."
+        try:
+            if isinstance(degrees, bool):
+                raise ValueError
+            degrees = int(float(degrees))
+        except (TypeError, ValueError):
+            return f"Error: invalid angle '{degrees}'; must be an integer (degrees)."
         if not 1 <= degrees <= 360:
-            return f"错误: 无效的角度 {degrees}. 角度必须在 1 到 360 度之间。"
-            
+            return f"Error: invalid angle {degrees}. Degrees must be between 1 and 360."
+
         try:
             if direction == 'clockwise':
                 self.tello.rotate_clockwise(degrees)
             else:
-                self.tello.rotate_counterclockwise(degrees)
-            return f"已向 {direction} 方向旋转 {degrees} 度。"
+                self.tello.rotate_counter_clockwise(degrees)
+            return f"Rotated {direction} by {degrees} degrees."
         except Exception as e:
-            logging.error(f"旋转时发生错误: {e}")
+            logging.error(f"Error during rotation: {e}")
             return self._explain_failure("Rotation", e)
 
     def get_battery(self) -> str:
-        """
-        获取无人机当前电量百分比。
-        Gets the current battery percentage of the drone.
-        """
+        """Gets the current battery percentage of the drone."""
         try:
             battery_level = self.tello.get_battery()
-            return f"无人机当前电量为 {battery_level}%。"
+            return f"Current drone battery: {battery_level}%."
         except Exception as e:
-            logging.error(f"获取电量时发生错误: {e}")
-            return f"获取电量失败: {e}"
+            logging.error(f"Error reading battery: {e}")
+            return f"Failed to read battery: {e}"
 
     def emergency_stop(self) -> str:
-        """
-        立即停止无人机所有电机。仅在紧急情况下使用。
-        Immediately stops all motors of the drone. Use in case of emergency.
-        """
+        """Immediately stops all motors of the drone. Use only in an emergency."""
         try:
             self.tello.emergency()
-            return "紧急停止已激活！所有电机已关闭。"
+            return "Emergency stop activated! All motors shut off."
         except Exception as e:
-            logging.error(f"执行紧急停止时发生错误: {e}")
-            return f"紧急停止失败: {e}"
+            logging.error(f"Error during emergency stop: {e}")
+            return f"Emergency stop failed: {e}"

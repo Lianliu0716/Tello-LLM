@@ -6,9 +6,10 @@ import logging
 
 from config import SHOW_VIDEO_STREAM
 
+
 class VideoStreamer:
-    """在一个独立的线程中处理Tello视频流的显示。"""
-    
+    """Handles displaying the Tello video stream in a background thread."""
+
     def __init__(self, tello_instance: Tello):
         self.tello = tello_instance
         self.frame = None
@@ -25,7 +26,7 @@ class VideoStreamer:
                 if not SHOW_VIDEO_STREAM:
                     time.sleep(0.01)
                     continue
-                
+
                 if self.frame is None:
                     time.sleep(0.01)
                     continue
@@ -35,25 +36,25 @@ class VideoStreamer:
 
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q'):
-                    print("检测到 'q' 键按下，将停止程序...")
+                    print("'q' key pressed, stopping program...")
                     self.running = False
                     break
         except Exception as e:
-            logging.error(f"视频线程出现错误: {e}", exc_info=True)
+            logging.error(f"Video stream thread error: {e}", exc_info=True)
         finally:
             if SHOW_VIDEO_STREAM:
                 cv2.destroyAllWindows()
 
     def start(self):
-        """启动视频流线程。"""
+        """Start the video stream thread."""
         if not self.running:
             self.running = True
             self.video_thread.start()
-            logging.info("视频流处理线程已启动。")
+            logging.info("Video stream thread started.")
 
     def stop(self):
-        """停止视频流线程。"""
+        """Stop the video stream thread."""
         if self.running:
             self.running = False
             self.video_thread.join(timeout=2)
-            logging.info("视频流处理线程已停止。")
+            logging.info("Video stream thread stopped.")

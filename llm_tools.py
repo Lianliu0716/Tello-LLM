@@ -1,10 +1,7 @@
 """
-此文件包含Ollama API所需的工具定义（Tool Definitions）。
-这些定义以JSON格式描述了可供大语言模型（LLM）使用的函数、
-它们的参数以及功能说明。
-
-描述中写明了中文说法与参数的对应关系（例如“向右转”= clockwise、
-“半米”= 50 厘米），以减少小模型理解错误。
+Tool definitions exposed to the LLM (used by both Gemini and Ollama).
+Each entry describes a callable drone control function, its parameters,
+and explicit phrasing mappings to minimize misinterpretation by smaller models.
 """
 
 from config import MAX_MOVE_CM
@@ -14,7 +11,7 @@ tools_definitions = [
         'type': 'function',
         'function': {
             'name': 'takeoff',
-            'description': '命令无人机从地面起飞。用户说“起飞”、“飞起来”、“升空”时使用。',
+            'description': 'Command the drone to take off from the ground. Use when the user asks to take off, launch, or lift off.',
             'parameters': {'type': 'object', 'properties': {}}
         }
     },
@@ -22,7 +19,7 @@ tools_definitions = [
         'type': 'function',
         'function': {
             'name': 'land',
-            'description': '命令无人机降落到地面。用户说“降落”、“着陆”、“落地”、“下来”时使用。',
+            'description': 'Command the drone to land safely on the ground. Use when the user asks to land, come down, or touch down.',
             'parameters': {'type': 'object', 'properties': {}}
         }
     },
@@ -31,8 +28,8 @@ tools_definitions = [
         'function': {
             'name': 'move',
             'description': (
-                '朝指定方向直线移动特定距离（不转向）。'
-                f'为了安全，单次最多移动 {MAX_MOVE_CM} 厘米，超过会被拒绝执行。'
+                'Move the drone in a straight line in a specified direction without rotating. '
+                f'For safety, each move is capped at {MAX_MOVE_CM} cm; larger distances are rejected.'
             ),
             'parameters': {
                 'type': 'object',
@@ -41,16 +38,16 @@ tools_definitions = [
                         'type': 'string',
                         'enum': ['forward', 'back', 'left', 'right', 'up', 'down'],
                         'description': (
-                            "移动方向：'forward' = 往前/向前；'back' = 往后/后退；"
-                            "'left' = 往左飞；'right' = 往右飞；'up' = 往上/上升；'down' = 往下/下降。"
+                            "Movement direction: 'forward' = move forward/ahead; 'back' = move backward/reverse; "
+                            "'left' = strafe left; 'right' = strafe right; 'up' = ascend/rise; 'down' = descend/lower."
                         )
                     },
                     'distance_cm': {
                         'type': 'integer',
                         'description': (
-                            '移动距离，单位是厘米（公分）。1 米（公尺）= 100 厘米，'
-                            '例如“一米”= 100，“半米”= 50，“五十公分”= 50。'
-                            f'必须在 20 到 {MAX_MOVE_CM} 之间。'
+                            'Distance to move in centimeters (cm). 1 meter = 100 cm '
+                            '(e.g., "one meter" = 100, "half a meter" = 50). '
+                            f'Must be an integer between 20 and {MAX_MOVE_CM}.'
                         )
                     }
                 },
@@ -62,7 +59,7 @@ tools_definitions = [
         'type': 'function',
         'function': {
             'name': 'rotate',
-            'description': '原地旋转无人机（转向），不会移动位置。',
+            'description': 'Rotate (yaw) the drone in place without changing its position.',
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -70,15 +67,15 @@ tools_definitions = [
                         'type': 'string',
                         'enum': ['clockwise', 'counter_clockwise'],
                         'description': (
-                            "旋转方向：'clockwise' = 顺时针 = 向右转/右转；"
-                            "'counter_clockwise' = 逆时针 = 向左转/左转。"
+                            "Rotation direction: 'clockwise' = turn right / CW; "
+                            "'counter_clockwise' = turn left / CCW."
                         )
                     },
                     'degrees': {
                         'type': 'integer',
                         'description': (
-                            '旋转角度（度），必须在 1 到 360 之间。'
-                            '“一圈”= 360，“半圈”= 180，“九十度”= 90。'
+                            'Rotation angle in degrees, between 1 and 360. '
+                            '"full circle/turn" = 360, "half turn/turn around" = 180, "quarter turn" = 90.'
                         )
                     }
                 },
@@ -90,7 +87,7 @@ tools_definitions = [
         'type': 'function',
         'function': {
             'name': 'get_battery',
-            'description': '获取无人机当前电量百分比。用户问“电量”、“还有多少电”时使用。',
+            'description': 'Get the current battery percentage of the drone. Use when the user asks about battery level or remaining power.',
             'parameters': {'type': 'object', 'properties': {}}
         }
     },
@@ -98,7 +95,11 @@ tools_definitions = [
         'type': 'function',
         'function': {
             'name': 'emergency_stop',
-            'description': '紧急情况下立即停止无人机所有电机（无人机会直接掉下来）。只有用户明确说“紧急停止”、“急停”时才使用，普通的“停”或“降落”请用 land。',
+            'description': (
+                'Immediately cut all motors in an emergency (the drone will drop immediately). '
+                'Use ONLY when the user explicitly requests an emergency stop / kill motors; '
+                'for normal stopping or landing, use land instead.'
+            ),
             'parameters': {'type': 'object', 'properties': {}}
         }
     }

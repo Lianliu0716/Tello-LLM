@@ -1,8 +1,9 @@
 """
-Tello 地面连线测试：只连线、读取状态，绝对不会起飞。
+Tello ground connection check: connects and reads status only; never takes off.
 
-用法（电脑要先连上 TELLO-XXXXXX 或 RMTT-XXXXXX 的 Wi-Fi）：
-    conda activate drone
+Usage (connect your computer to the TELLO-XXXXXX or RMTT-XXXXXX Wi-Fi first,
+or ensure TELLO_IP in config.py points to the drone in router mode):
+    conda activate tello_drone
     python utils/ground_check.py
 """
 import logging
@@ -20,36 +21,36 @@ logging.getLogger("djitellopy").setLevel(logging.WARNING)
 
 
 def main():
-    print(f"1/3 正在连线 Tello（{TELLO_IP}，约需 5 秒）...")
+    print(f"1/3 Connecting to Tello ({TELLO_IP}, takes ~5 seconds)...")
     tello = Tello(host=TELLO_IP)
     tello.RESPONSE_TIMEOUT = 7
     try:
         tello.connect()
     except Exception as e:
-        print(f"\n❌ 连线失败：{e}\n")
+        print(f"\n[FAIL] Connection failed: {e}\n")
         msg = str(e).lower()
         if "state packet" in msg:
-            print("   指令送出去了，但收不到无人机回传的状态资料。")
-            print("   → 多半是 Windows 防火墙挡住了，请确认已执行开放 UDP 8889/8890/11111 的指令。")
+            print("   Command was sent, but no state packets were received from the drone.")
+            print("   -> Likely blocked by a firewall; ensure UDP ports 8889/8890/11111 are open.")
         else:
-            print("   可能原因：")
-            print("   → 电脑的 Wi-Fi 没有连到 TELLO-XXXXXX")
-            print("   → 无人机没开机，或指示灯不是黄灯闪烁")
-            print("   → 无人机开机太久自动关闭了，请重新开机再试")
+            print("   Possible causes:")
+            print("   -> Computer Wi-Fi is not connected to TELLO-XXXXXX / RMTT-XXXXXX")
+            print("   -> Drone is powered off or indicator light is not blinking yellow")
+            print("   -> Drone powered itself off after being idle; power it on again")
         sys.exit(1)
 
-    print("   ✅ 连线成功！\n")
-    print("2/3 读取无人机状态：")
-    print(f"   电量     : {tello.get_battery()} %")
-    print(f"   温度     : {tello.get_temperature()} °C")
-    print(f"   高度     : {tello.get_height()} cm（在地上应为 0）")
+    print("   [OK] Connected!\n")
+    print("2/3 Reading drone status:")
+    print(f"   Battery     : {tello.get_battery()} %")
+    print(f"   Temperature : {tello.get_temperature()} C")
+    print(f"   Height      : {tello.get_height()} cm (should be 0 on the ground)")
     try:
-        print(f"   SDK 版本 : {tello.query_sdk_version()}")
+        print(f"   SDK version : {tello.query_sdk_version()}")
     except Exception:
         pass
 
-    # 前方测距感测器（只有 RoboMaster TT 装上扩展模组才有）。
-    # main.py 往前飞之前会靠它确认前方距离，读不到就会拒绝往前飞。
+    # Front ToF sensor (only present on RoboMaster TT with the expansion kit).
+    # main.py relies on it before forward moves and refuses to fly forward if unreadable.
     front_ok = False
     try:
         # query_expansion skips the "unknown command: keepalive" noise packet this drone
@@ -59,22 +60,22 @@ def main():
         if len(parts) == 2 and parts[0] == "tof" and parts[1].isdigit():
             front_ok = True
             mm = int(parts[1])
-            note = "前方没有障碍物（超出量程）" if mm >= 8000 else "用手挡在前面，数字应该会变小"
-            print(f"   前方测距 : {mm // 10} cm（{note}）")
+            note = "no obstacle in range" if mm >= 8000 else "hold a hand in front to verify the reading drops"
+            print(f"   Front ToF   : {mm // 10} cm ({note})")
         else:
-            print(f"   前方测距 : 读不到（无人机回传: {response!r}）")
+            print(f"   Front ToF   : unreadable (drone reply: {response!r})")
     except Exception as e:
-        print(f"   前方测距 : 读不到（{e}）")
+        print(f"   Front ToF   : unreadable ({e})")
 
     battery = tello.get_battery()
-    print("\n3/3 结果：")
+    print("\n3/3 Summary:")
     if battery < 20:
-        print(f"   ⚠️ 电量只有 {battery}%，Tello 低于约 10% 会拒绝起飞，建议先充电。")
+        print(f"   [WARN] Battery is only {battery}%. Tello refuses takeoff below ~10%; charge it first.")
     else:
-        print("   ✅ 一切正常，可以准备第一次试飞。")
+        print("   [OK] Everything looks good. Ready for a test flight.")
     if not front_ok:
-        print("   ⚠️ 读不到前方测距感测器，main.py 会拒绝所有“往前飞”的指令。")
-        print("      → 确认扩展模组已装好并接上，或把 config.py 的 REQUIRE_FRONT_SENSOR 改为 False。")
+        print("   [WARN] Front distance sensor unreadable; main.py will refuse all forward moves.")
+        print("          -> Check the expansion kit connection, or set REQUIRE_FRONT_SENSOR = False in config.py.")
 
     tello.end()
 
