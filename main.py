@@ -12,11 +12,11 @@ from typing import Union
 from config import (LLM_PROVIDER, GEMINI_MODEL, LLM_MODEL, LLM_THINK, LLM_KEEP_ALIVE,
                     TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE,
                     ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP,
-                    ENABLE_VOICE, VOICE_SAMPLE_RATE)
+                    ENABLE_VOICE, VOICE_SAMPLE_RATE, VOICE_PTT_KEY)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
-from voice_input import record_voice_wav
+from voice_input import record_voice_wav, read_command_or_voice
 
 if LLM_PROVIDER == "gemini":
     from dotenv import load_dotenv
@@ -49,6 +49,8 @@ for proxy in ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY']:
 # Every command sent to the drone must hold this lock, so that a keepalive query and a flight
 # command are never sent at the same time and cannot read each other's reply.
 drone_lock = threading.Lock()
+
+PTT_KEY_NAME = "Space" if VOICE_PTT_KEY == " " else VOICE_PTT_KEY
 
 # Cap Gemini conversation history to the most recent items (~2-3 turns) so latency stays flat.
 MAX_GEMINI_HISTORY = 8
@@ -265,6 +267,22 @@ def extract_gemini_text(response) -> str:
     return " ".join(t for t in texts if t)
 
 
+def join_transcripts(parts: list) -> Union[str, None]:
+    """
+    Combine the `transcript` values Gemini put in each tool call of one voice command.
+
+    Usually every call carries the same full sentence. Sometimes Gemini gives each call only
+    its own piece ("take off", "go up 40", ...); showing just the first piece would hide what
+    else it heard, so the pieces are joined in order instead.
+    """
+    if not parts:
+        return None
+    longest = max(parts, key=len)
+    if all(p.lower() in longest.lower() for p in parts):
+        return longest
+    return " / ".join(parts)
+
+
 def build_gemini_tools(include_transcript: bool = False):
     """
     Convert tools_definitions from llm_tools.py into Gemini FunctionDeclaration objects.
@@ -283,7 +301,9 @@ def build_gemini_tools(include_transcript: bool = False):
         if include_transcript:
             properties['transcript'] = {
                 'type': 'string',
-                'description': 'Exact verbatim transcription of what the user said in the audio.',
+                'description': ('Exact verbatim transcription of EVERYTHING the user said in the audio: '
+                                'the whole sentence, not only the part for this action. '
+                                'Use the same full text in every tool call.'),
             }
             if 'transcript' not in required:
                 required.append('transcript')
@@ -415,7 +435,7 @@ def main():
     if LLM_PROVIDER == "gemini":
         logging.info(f"--- LLM Backend: Gemini ({GEMINI_MODEL}) ---")
         if ENABLE_VOICE:
-            logging.info("--- Voice Input: Enabled (press [Enter] on an empty line to speak) ---")
+            logging.info(f"--- Voice Input: Enabled (hold [{PTT_KEY_NAME}] to talk, release to send; or [Enter] on an empty line) ---")
     else:
         logging.info(f"--- LLM Backend: Ollama ({LLM_MODEL}) ---")
 
@@ -428,10 +448,15 @@ def main():
         logging.info("Connected successfully!")
         logging.info(f"Drone battery: {tello.get_battery()}%")
         tello.streamon()
-        video_streamer = VideoStreamer(tello)
+        voice_enabled = ENABLE_VOICE and LLM_PROVIDER == "gemini"
+        video_streamer = VideoStreamer(
+            tello, voice_enabled=voice_enabled, sample_rate=VOICE_SAMPLE_RATE, ptt_key=VOICE_PTT_KEY,
+            # Real drone: E-STOP from the video window goes out at once, even mid-command.
+            on_emergency=(lambda: send_udp_direct("emergency", repeats=3)) if USE_REAL_DRONE else None)
         video_streamer.start()
         if SHOW_VIDEO_STREAM:
-            logging.info("Video stream started. Press 'q' in the video window to quit.")
+            logging.info(f"Video window started. In the window: hold [{PTT_KEY_NAME}] to talk, "
+                         "x = E-STOP, l = land, q = quit.")
         else:
             logging.info("Video stream running in background (display disabled).")
         drone_tools = DroneTools(tello)
@@ -456,9 +481,8 @@ def main():
             gemini_tools_text = build_gemini_tools(include_transcript=False)
             gemini_tools_voice = build_gemini_tools(include_transcript=True)
 
-        voice_enabled = ENABLE_VOICE and LLM_PROVIDER == "gemini"
         prompt_label = (
-            ">>> Command ([Enter]=speak | l=land | x=E-STOP | quit): "
+            f">>> Command (hold [{PTT_KEY_NAME}]=talk | [Enter]=speak | l=land | x=E-STOP | quit): "
             if voice_enabled
             else ">>> Command (l=land | x=E-STOP | quit): "
         )
@@ -466,12 +490,19 @@ def main():
         # --- Main interactive loop ---
         while video_streamer.running:
             discard_typed_ahead_input()
-            prompt = input(prompt_label)
+            # Reads the terminal (typing, or holding the push-to-talk key) and the video window.
+            prompt, audio_bytes = read_command_or_voice(
+                prompt_label, sample_rate=VOICE_SAMPLE_RATE,
+                ptt_key=VOICE_PTT_KEY if voice_enabled else None,
+                events=video_streamer.events)
+            if prompt is None and audio_bytes is None:
+                continue  # recording too short, silent, or failed
+            if prompt is None:
+                prompt = ""
             if prompt.strip().lower() in ['quit', 'exit']:
                 break
 
-            audio_bytes = None
-            if not prompt.strip():
+            if audio_bytes is None and not prompt.strip():
                 if not voice_enabled:
                     continue
                 audio_bytes, override_text = record_voice_wav(sample_rate=VOICE_SAMPLE_RATE)
@@ -549,7 +580,8 @@ def main():
                                 types.Part.from_bytes(data=audio_bytes, mime_type='audio/wav'),
                                 types.Part.from_text(
                                     text='Listen to this spoken drone command. '
-                                         'If clear, call the matching tool(s) and put the exact words you heard in `transcript`. '
+                                         'If clear, call the matching tool(s) and put the complete sentence you heard in `transcript` '
+                                         '(the full sentence in every call, even when it is split into several actions). '
                                          'If unclear, silent, or ambiguous, reply with `Transcript: "<what you heard>"` '
                                          'and ask the user to repeat without calling any tool.'
                                 ),
@@ -582,14 +614,15 @@ def main():
                     logging.info(f"Gemini ({GEMINI_MODEL}) latency: {time.time() - started:.2f}s")
 
                     # Extract voice transcript (if any) and clean args before displaying/executing.
-                    heard_text = None
+                    heard_parts = []
                     parsed_calls = []
                     for fc in (response.function_calls or []):
                         call_args = dict(fc.args or {})
-                        t_val = call_args.pop('transcript', None)
-                        if t_val and not heard_text:
-                            heard_text = str(t_val).strip()
+                        t_val = str(call_args.pop('transcript', '') or '').strip()
+                        if t_val and t_val not in heard_parts:
+                            heard_parts.append(t_val)
                         parsed_calls.append((fc.name, call_args))
+                    heard_text = join_transcripts(heard_parts)
 
                     # Replace raw audio bytes in history with text so future turns stay small
                     # and Gemini remembers what was spoken.

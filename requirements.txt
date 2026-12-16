@@ -5,3 +5,7 @@ numpy
 Pillow
 transformers
 tqdm
+google-genai
+python-dotenv
+sounddevice
+pygame

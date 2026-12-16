@@ -30,11 +30,12 @@ TELLO_COMMAND_TIMEOUT = 15
 # Must be well below 15.
 KEEPALIVE_INTERVAL = 5
 
-# Whether to display the live video stream window. Set to False in headless or remote setups.
-SHOW_VIDEO_STREAM = False
+# Whether to display the live video window (pygame). In it, hold the push-to-talk key to talk.
+# Set to False in headless or remote setups.
+SHOW_VIDEO_STREAM = True
 
 # Whether to connect to a real Tello drone. Set to False to use the local simulator for debugging.
-USE_REAL_DRONE = True
+USE_REAL_DRONE = False
 
 # True : Send all user inputs to the LLM for interpretation.
 # False: Try parsing direct commands first (e.g. "takeoff", "move forward 50") and fall back
@@ -42,9 +43,14 @@ USE_REAL_DRONE = True
 ALWAYS_USE_LLM = False
 
 # --- Voice input (Gemini multimodal audio) ---
-# True : Press [Enter] on an empty line in main.py to record a voice command and send it to Gemini.
+# True : Hold VOICE_PTT_KEY (or press [Enter] on an empty line) in main.py to record a voice
+#        command and send it to Gemini.
 # False: Text-only input.
 ENABLE_VOICE = True
+
+# Push-to-talk key: hold it on an empty prompt to record, release it to send.
+# " " is the Space bar. Any single key works, but avoid "l" and "x" (land / E-STOP).
+VOICE_PTT_KEY = " "
 
 # Audio sample rate in Hz for microphone recording (16000 Hz is compact and clear for speech).
 VOICE_SAMPLE_RATE = 16000
