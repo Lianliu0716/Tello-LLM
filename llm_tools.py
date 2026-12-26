@@ -94,6 +94,17 @@ tools_definitions = [
     {
         'type': 'function',
         'function': {
+            'name': 'capture_image',
+            'description': (
+                'Capture the current camera frame and save it as a PNG image in result/captures/. '
+                'Use when the user asks to take a photo, capture an image, take a picture, or save a screenshot.'
+            ),
+            'parameters': {'type': 'object', 'properties': {}}
+        }
+    },
+    {
+        'type': 'function',
+        'function': {
             'name': 'emergency_stop',
             'description': (
                 'Immediately cut all motors in an emergency (the drone will drop immediately). '

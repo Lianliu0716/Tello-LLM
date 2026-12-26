@@ -63,8 +63,9 @@ class DroneTools:
     Wraps all drone control tools callable by the LLM.
     Each public method is an independent, atomic drone action.
     """
-    def __init__(self, tello_instance):
+    def __init__(self, tello_instance, video_streamer=None):
         self.tello = tello_instance
+        self.video_streamer = video_streamer  # set after VideoStreamer is started
 
     def _explain_failure(self, action: str, error: Exception) -> str:
         """Turn a low-level failure into a message that says what happened and what to do."""
@@ -227,6 +228,16 @@ class DroneTools:
         except Exception as e:
             logging.error(f"Error reading battery: {e}")
             return f"Failed to read battery: {e}"
+
+    def capture_image(self) -> str:
+        """
+        Captures the current camera frame and saves it as a PNG in result/captures/.
+        Use when the user asks to take a photo, capture an image, or save a screenshot.
+        Returns the saved file path on success, or an error message.
+        """
+        if self.video_streamer is None:
+            return "Capture failed: video streamer is not available."
+        return self.video_streamer.capture_frame()
 
     def emergency_stop(self) -> str:
         """Immediately stops all motors of the drone. Use only in an emergency."""

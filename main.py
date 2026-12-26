@@ -456,10 +456,10 @@ def main():
         video_streamer.start()
         if SHOW_VIDEO_STREAM:
             logging.info(f"Video window started. In the window: hold [{PTT_KEY_NAME}] to talk, "
-                         "x = E-STOP, l = land, q = quit.")
+                         "c = capture, x = E-STOP, l = land, q = quit.")
         else:
             logging.info("Video stream running in background (display disabled).")
-        drone_tools = DroneTools(tello)
+        drone_tools = DroneTools(tello, video_streamer=video_streamer)
         threading.Thread(target=keepalive_loop, args=(tello, keepalive_stop), daemon=True).start()
         # Load the Ollama model in the background so the prompt is available immediately.
         threading.Thread(target=warm_up_llm, daemon=True).start()

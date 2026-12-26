@@ -3,10 +3,12 @@ import os
 import queue
 import threading
 import time
+from datetime import datetime
 from typing import Callable, Optional
 
 import numpy as np
 from djitellopy import Tello
+from PIL import Image
 
 from config import SHOW_VIDEO_STREAM
 from voice_input import HOLD_MAX_S, encode_wav, load_sounddevice
@@ -16,6 +18,9 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 WINDOW_SIZE = (720, 540)  # initial size; the window can be resized
 FPS = 30
 
+# Directory where captured benchmark images are saved (relative to this file).
+CAPTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result", "captures")
+
 
 class VideoStreamer:
     """
@@ -23,6 +28,7 @@ class VideoStreamer:
 
     Window keys:
       hold the push-to-talk key (Space)  record a voice command; release to send it
+      c                                  capture and save the current frame to result/captures/
       x                                  E-STOP
       l                                  land
       q or closing the window            quit the program
@@ -101,6 +107,51 @@ class VideoStreamer:
         self._status = text
         self._status_until = time.time() + seconds
 
+    # --- Image capture ---
+    def capture_frame(self) -> str:
+        """
+        Save the current camera frame as a PNG file inside result/captures/.
+
+        Returns the saved file path on success, or an error message string.
+        The frame size is whatever the Tello camera provides (typically 960x720).
+        The frame is an RGB numpy array; Pillow saves it at its native resolution.
+        """
+        frame = self.frame
+        if frame is None:
+            msg = "Capture failed: no frame available yet (video stream not ready)."
+            logging.warning(msg)
+            return msg
+        try:
+            os.makedirs(CAPTURE_DIR, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            # Several captures can land in the same second (repeated key presses, or the key
+            # and the capture_image tool together). Opening with "x" fails if the name is
+            # already taken, so every capture gets its own file: tello_<time>.png, then
+            # tello_<time>_2.png, tello_<time>_3.png, ...
+            count = 1
+            while True:
+                suffix = "" if count == 1 else f"_{count}"
+                filepath = os.path.join(CAPTURE_DIR, f"tello_{timestamp}{suffix}.png")
+                try:
+                    output = open(filepath, "xb")
+                    break
+                except FileExistsError:
+                    count += 1
+            # frame is an RGB numpy array from djitellopy; height x width x 3.
+            # Pillow saves it at the array's native resolution — no hardcoded size needed.
+            try:
+                with output:
+                    Image.fromarray(np.ascontiguousarray(frame)).save(output, format="PNG")
+            except Exception:
+                os.remove(filepath)  # do not leave an empty or partial image behind
+                raise
+            logging.info(f"Frame captured: {filepath}  (size: {frame.shape[1]}x{frame.shape[0]})")
+            return filepath
+        except Exception as e:
+            msg = f"Capture failed: {e}"
+            logging.error(msg)
+            return msg
+
     # --- Window keys ---
     def _handle_event(self, pygame, ev):
         if ev.type == pygame.QUIT:
@@ -118,6 +169,13 @@ class VideoStreamer:
                 self._stop_recording(send=False)
                 self.events.put(("text", "l"))
                 self._show_status("Land")
+            elif ev.key == pygame.K_c:
+                filepath = self.capture_frame()
+                if filepath.startswith("Capture failed"):
+                    self._show_status(filepath)
+                else:
+                    self._show_status(f"Saved: {os.path.basename(filepath)}")
+                    print(f"[Capture] {filepath}")
             elif ev.key == pygame.K_q:
                 self._quit()
         elif ev.type == pygame.KEYUP and ev.key == ord(self.ptt_key):
@@ -150,8 +208,8 @@ class VideoStreamer:
             screen.blit(font.render(self._status, True, (255, 230, 80)), (16, 17))
 
         key_name = "Space" if self.ptt_key == " " else self.ptt_key
-        hint = (f"Hold {key_name} = talk   x = E-STOP   l = land   q = quit" if self.voice_enabled
-                else "x = E-STOP   l = land   q = quit")
+        hint = (f"Hold {key_name} = talk   c = capture   x = E-STOP   l = land   q = quit" if self.voice_enabled
+                else "c = capture   x = E-STOP   l = land   q = quit")
         text = font.render(hint, True, (255, 255, 255))
         bar = pygame.Surface((width, text.get_height() + 10), pygame.SRCALPHA)
         bar.fill((0, 0, 0, 140))
