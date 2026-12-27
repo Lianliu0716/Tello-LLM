@@ -13,7 +13,8 @@ from config import (LLM_PROVIDER, GEMINI_MODEL, LLM_MODEL, LLM_THINK, LLM_KEEP_A
                     TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE,
                     ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP,
                     ENABLE_VOICE, VOICE_SAMPLE_RATE, VOICE_PTT_KEY,
-                    SEND_CAMERA_FRAME, CAMERA_FRAME_WIDTH, AUTO_MAX_STEPS, AUTO_STEP_MAX_CM)
+                    SEND_CAMERA_FRAME, CAMERA_FRAME_WIDTH, AUTO_MAX_STEPS, AUTO_STEP_MAX_CM,
+                    SPEECH_TO_TEXT, WHISPER_MODEL_SIZE)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
@@ -507,13 +508,23 @@ def main():
         logging.info("Connected successfully!")
         logging.info(f"Drone battery: {tello.get_battery()}%")
         tello.streamon()
-        # Voice needs Gemini: as the backend, or (Ollama backend) to turn speech into text.
-        voice_enabled = ENABLE_VOICE and genai is not None and (
-            LLM_PROVIDER == "gemini" or bool(os.environ.get("GEMINI_API_KEY")))
+        # Voice: the Gemini backend listens to the recording itself. The Ollama model cannot,
+        # so the recording is first turned into text, by Whisper on this computer
+        # (SPEECH_TO_TEXT = "whisper") or by Gemini; Gemini is also the fallback for Whisper.
+        gemini_available = genai is not None and bool(os.environ.get("GEMINI_API_KEY"))
+        whisper = None
+        if ENABLE_VOICE and LLM_PROVIDER != "gemini" and SPEECH_TO_TEXT == "whisper":
+            from speech_to_text import WhisperTranscriber
+            whisper = WhisperTranscriber(WHISPER_MODEL_SIZE)  # loads in the background
+        voice_enabled = ENABLE_VOICE and (
+            (LLM_PROVIDER == "gemini" and genai is not None) or whisper is not None or gemini_available)
         if ENABLE_VOICE and not voice_enabled:
-            logging.warning("Voice input is off: it needs GEMINI_API_KEY in .env to turn speech into text.")
+            logging.warning("Voice input is off: set SPEECH_TO_TEXT = \"whisper\" in config.py, "
+                            "or put GEMINI_API_KEY in .env.")
         elif voice_enabled and LLM_PROVIDER != "gemini":
-            logging.info(f"--- Voice Input: Enabled (Gemini writes down what you say, then {LLM_MODEL} decides) ---")
+            writer = f"Whisper '{WHISPER_MODEL_SIZE}' on this computer" if whisper else "Gemini"
+            logging.info(f"--- Voice Input: Enabled ({writer} writes down what you say, "
+                         f"then {LLM_MODEL} decides) ---")
         video_streamer = VideoStreamer(
             tello, voice_enabled=voice_enabled, sample_rate=VOICE_SAMPLE_RATE, ptt_key=VOICE_PTT_KEY,
             # Real drone: E-STOP from the video window goes out at once, even mid-command.
@@ -534,7 +545,7 @@ def main():
         gemini_tools_text = None
         gemini_tools_voice = None
         gemini_contents = []
-        if LLM_PROVIDER == "gemini" or voice_enabled:
+        if LLM_PROVIDER == "gemini" or (voice_enabled and gemini_available):
             if not os.environ.get("GEMINI_API_KEY"):
                 logging.error("GEMINI_API_KEY not found. Please check your .env file.")
             http_kwargs = {"timeout": GEMINI_TIMEOUT_MS}
@@ -798,9 +809,20 @@ def main():
                     YELLOW = '\033[93m'
                     ENDC = '\033[0m'
                     if audio_bytes is not None:
-                        started = time.time()
-                        prompt = transcribe_with_gemini(gemini_client, audio_bytes)
-                        logging.info(f"Gemini speech-to-text latency: {time.time() - started:.2f}s")
+                        prompt = None
+                        if whisper is not None:
+                            started = time.time()
+                            try:
+                                prompt, language = whisper.transcribe(audio_bytes)
+                                logging.info(f"Whisper speech-to-text ({language}) latency: "
+                                             f"{time.time() - started:.2f}s")
+                            except Exception as e:
+                                logging.error(f"Whisper failed: {e}"
+                                              + ("; trying Gemini." if gemini_client else ""))
+                        if prompt is None and gemini_client is not None:
+                            started = time.time()
+                            prompt = transcribe_with_gemini(gemini_client, audio_bytes)
+                            logging.info(f"Gemini speech-to-text latency: {time.time() - started:.2f}s")
                         if not prompt:
                             print(f"{CYAN}[Voice] No clear speech heard. Please say it again.{ENDC}")
                             continue

@@ -31,17 +31,10 @@ load_dotenv(os.path.join(PROJECT, ".env"))
 
 from config import GEMINI_MODEL, VOICE_SAMPLE_RATE  # noqa: E402
 from voice_input import load_sounddevice  # noqa: E402
+import speech_to_text  # noqa: E402
 
 SAVE_DIR = os.path.join(PROJECT, "result", "stt")
 WHISPER_SIZES = ["tiny", "base", "small"]
-
-# Example sentences given to Whisper as a hint, one set per language: it then spells drone
-# words (and units: 公分, not 公尺) the way these do.
-WHISPER_HINT = {
-    "en": ("Drone commands: take off, land, fly forward, back, left, right, up, down, turn right "
-           "90 degrees, move back 20, go up 30 centimeters, fly to the lamp, what do you see."),
-    "zh": "無人機指令：起飛，降落，往前飛五十公分，往後，往左，往右，上升三十公分，下降，右轉九十度，飛到檯燈，你看到什麼。",
-}
 
 SUGGESTED = [
     "Take off and go up 30",
@@ -84,20 +77,8 @@ def gemini_transcribe(client, types, wav: bytes) -> str:
 
 
 def whisper_transcribe(model, wav: bytes) -> str:
-    """
-    Whisper, limited to Chinese or English. Letting it guess among all languages made it pick
-    Korean, Russian or Polish for some commands, and then retry again and again (up to 60 s
-    for one command). Now it only chooses between zh and en, and does not retry.
-    """
-    with wave.open(io.BytesIO(wav)) as w:
-        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
-    _, _, all_probs = model.detect_language(audio)
-    probs = dict(all_probs)
-    language = "zh" if probs.get("zh", 0) > probs.get("en", 0) else "en"
-    segments, _ = model.transcribe(audio, language=language, beam_size=1, temperature=0.0,
-                                   initial_prompt=WHISPER_HINT[language], vad_filter=True,
-                                   condition_on_previous_text=False, without_timestamps=True)
-    return f"[{language}] " + " ".join(s.text.strip() for s in segments).strip()
+    text, language = speech_to_text.transcribe(model, wav)
+    return f"[{language}] {text}"
 
 
 def main():

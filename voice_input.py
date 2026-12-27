@@ -1,8 +1,8 @@
 """
-Simple push-to-talk voice recording helper for Gemini multimodal audio input.
+Simple push-to-talk voice recording helper: the recording goes to Gemini or to Whisper.
 
 Records 16 kHz mono 16-bit PCM audio in memory as WAV bytes so it can be sent
-directly to Gemini without saving temporary files or running a local STT model.
+directly to Gemini, or to Whisper (speech_to_text.py), without saving temporary files.
 
 Two ways to record:
 - Hold-to-talk in the video window (video_streamer.py): exact key press/release events.
@@ -60,7 +60,7 @@ def encode_wav(chunks, sample_rate: int, min_duration_s: float, min_rms: float) 
         wf.writeframes(audio.tobytes())
 
     print(
-        f"   [Voice] Captured {duration_s:.1f}s ({len(buf.getvalue()) // 1024} KB). Sending to Gemini...",
+        f"   [Voice] Captured {duration_s:.1f}s ({len(buf.getvalue()) // 1024} KB). Sending...",
         flush=True,
     )
     return buf.getvalue()

@@ -100,7 +100,7 @@ class VideoStreamer:
         wav = encode_wav(self._chunks, self.sample_rate, min_duration_s=0.3, min_rms=30.0)
         if wav:
             self.events.put(("voice", wav))
-            self._show_status("Sent to Gemini")
+            self._show_status("Voice sent")
         else:
             self._show_status("Too short or too quiet")
 

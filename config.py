@@ -47,12 +47,24 @@ USE_REAL_DRONE = False
 #        to the LLM only if parsing fails. Saves latency for simple commands.
 ALWAYS_USE_LLM = False
 
-# --- Voice input (Gemini multimodal audio) ---
+# --- Voice input ---
 # True : Hold VOICE_PTT_KEY (or press [Enter] on an empty line) in main.py to record a voice
-#        command and send it to Gemini. With LLM_PROVIDER = "ollama", Gemini only writes down
-#        what was said and the Ollama model decides what to do (needs GEMINI_API_KEY in .env).
+#        command. With LLM_PROVIDER = "gemini" it goes to Gemini; with "ollama" it is first
+#        turned into text (see SPEECH_TO_TEXT) and the Ollama model decides what to do.
 # False: Text-only input.
 ENABLE_VOICE = True
+
+# Who writes down what you say when LLM_PROVIDER = "ollama" (the Ollama model cannot hear):
+# "whisper": faster-whisper on this computer. No internet needed for this step, and about
+#            2 s per command with "small". In our test with 7 Chinese/English commands it got
+#            6 right, Gemini 3. Falls back to Gemini if Whisper fails and GEMINI_API_KEY is set.
+# "gemini" : Gemini online (needs GEMINI_API_KEY in .env), about 1.2 s on a good connection.
+# With LLM_PROVIDER = "gemini", Gemini always listens to the recording itself.
+SPEECH_TO_TEXT = "whisper"
+
+# Whisper model size: "small" (most accurate, ~2 s), "base" (~0.8 s, good English but poor
+# Chinese) or "tiny" (fastest, many mistakes). Downloaded once, to ~/.cache/huggingface/hub/.
+WHISPER_MODEL_SIZE = "small"
 
 # Push-to-talk key: hold it on an empty prompt to record, release it to send.
 # " " is the Space bar. Any single key works, but avoid "l" and "x" (land / E-STOP).
