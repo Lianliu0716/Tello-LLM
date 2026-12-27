@@ -12,19 +12,35 @@ from typing import Union
 from config import (LLM_PROVIDER, GEMINI_MODEL, LLM_MODEL, LLM_THINK, LLM_KEEP_ALIVE,
                     TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE,
                     ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP,
-                    ENABLE_VOICE, VOICE_SAMPLE_RATE, VOICE_PTT_KEY)
+                    ENABLE_VOICE, VOICE_SAMPLE_RATE, VOICE_PTT_KEY,
+                    SEND_CAMERA_FRAME, CAMERA_FRAME_WIDTH, AUTO_MAX_STEPS, AUTO_STEP_MAX_CM)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
 from voice_input import record_voice_wav, read_command_or_voice
 
-if LLM_PROVIDER == "gemini":
-    from dotenv import load_dotenv
-    from google import genai
-    from google.genai import types
-    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+from dotenv import load_dotenv
+# .env (never committed) holds GEMINI_API_KEY and OLLAMA_HOST.
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
+if LLM_PROVIDER == "gemini" or ENABLE_VOICE:
+    # With the Ollama backend, Gemini is still used for one thing: turning a voice recording
+    # into text, because the Ollama model cannot listen to audio.
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        if LLM_PROVIDER == "gemini":
+            raise
+        genai = types = None
 else:
+    genai = types = None
+if LLM_PROVIDER != "gemini":
     import ollama
+    # OLLAMA_HOST in .env points at a remote Ollama server (e.g. a shared one, over
+    # Tailscale). Without it, the Ollama running on this computer is used.
+    OLLAMA_HOST = os.getenv("OLLAMA_HOST") or "http://localhost:11434"
+    ollama_client = ollama.Client(host=OLLAMA_HOST)
 
 # --- Select real Tello or MockTello based on config ---
 if USE_REAL_DRONE:
@@ -88,6 +104,43 @@ def trim_gemini_history(contents: list, max_items: int = MAX_GEMINI_HISTORY) -> 
             break
         trimmed.pop(0)
     return trimmed
+
+
+def trim_ollama_history(messages: list, max_items: int = MAX_GEMINI_HISTORY) -> list:
+    """
+    Keep the system prompt plus the most recent turns, starting on a user message, and keep
+    the camera image only in the newest user message: images are large, and every image left
+    in the history would be sent to the server again with each new command.
+    """
+    system, rest = messages[:1], messages[1:]
+    if len(rest) > max_items:
+        rest = rest[-max_items:]
+        while rest and rest[0].get('role') != 'user':
+            rest.pop(0)
+    for message in rest:
+        if isinstance(message, dict) and message.get('images'):
+            message.pop('images')
+            message['content'] = f"{message.get('content', '')} [camera image was attached]"
+    return system + rest
+
+
+def transcribe_with_gemini(gemini_client, audio_bytes: bytes) -> str:
+    """
+    Turn a voice recording into text with Gemini, for the Ollama backend (which cannot hear).
+    Returns the words spoken, or "" when there was no clear speech.
+    """
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[types.Content(role='user', parts=[
+            types.Part.from_bytes(data=audio_bytes, mime_type='audio/wav'),
+            types.Part.from_text(
+                text='This is a spoken command for a drone. Write down exactly the words spoken, '
+                     'in the language spoken, and nothing else. If there is no clear speech, '
+                     'reply with exactly: [unclear]'),
+        ])],
+    )
+    text = extract_gemini_text(response).strip().strip('"')
+    return "" if not text or "[unclear]" in text.lower() else text
 
 
 def keepalive_loop(tello, stop_event: threading.Event):
@@ -251,7 +304,13 @@ SYSTEM_PROMPT = (
     'in exact order in the SAME single response—do not wait for another turn. '
     '3) Only call emergency_stop if the user explicitly says "emergency stop" or "kill motors"; '
     'for normal stopping or landing, use land. '
-    '4) Keep responses concise.'
+    '4) Keep responses concise, in the language the user speaks. '
+    'Camera: a user message may come with the current image from the drone\'s front camera. '
+    'When the user refers to something that can be seen (e.g. "fly to the lamp", "what do you see", '
+    '"go through the door"), use the image to decide the direction and the distance, and keep each '
+    'move small (20-100 cm), because you only see one picture per command. If the target is not in '
+    'the image, rotate to look for it or say that you cannot see it. If the user only asks what you '
+    'see, answer in words and call no tool.'
 )
 
 
@@ -326,7 +385,7 @@ def format_tool_call(func_name: str, args: dict) -> str:
 
 def warm_up_llm():
     """
-    Get the local Ollama model ready before the first command needs it.
+    Get the Ollama model ready before the first command needs it.
 
     The first request after a pause took about 7 seconds, while the drone hovered and
     waited: the model had to be loaded into memory and had to read the system prompt and
@@ -338,7 +397,7 @@ def warm_up_llm():
         return
     try:
         started = time.time()
-        ollama.chat(
+        ollama_client.chat(
             model=LLM_MODEL,
             messages=[{'role': 'system', 'content': SYSTEM_PROMPT},
                       {'role': 'user', 'content': 'battery'}],
@@ -437,7 +496,7 @@ def main():
         if ENABLE_VOICE:
             logging.info(f"--- Voice Input: Enabled (hold [{PTT_KEY_NAME}] to talk, release to send; or [Enter] on an empty line) ---")
     else:
-        logging.info(f"--- LLM Backend: Ollama ({LLM_MODEL}) ---")
+        logging.info(f"--- LLM Backend: Ollama ({LLM_MODEL}) at {OLLAMA_HOST} ---")
 
     try:
         logging.info("Connecting to Tello drone...")
@@ -448,7 +507,13 @@ def main():
         logging.info("Connected successfully!")
         logging.info(f"Drone battery: {tello.get_battery()}%")
         tello.streamon()
-        voice_enabled = ENABLE_VOICE and LLM_PROVIDER == "gemini"
+        # Voice needs Gemini: as the backend, or (Ollama backend) to turn speech into text.
+        voice_enabled = ENABLE_VOICE and genai is not None and (
+            LLM_PROVIDER == "gemini" or bool(os.environ.get("GEMINI_API_KEY")))
+        if ENABLE_VOICE and not voice_enabled:
+            logging.warning("Voice input is off: it needs GEMINI_API_KEY in .env to turn speech into text.")
+        elif voice_enabled and LLM_PROVIDER != "gemini":
+            logging.info(f"--- Voice Input: Enabled (Gemini writes down what you say, then {LLM_MODEL} decides) ---")
         video_streamer = VideoStreamer(
             tello, voice_enabled=voice_enabled, sample_rate=VOICE_SAMPLE_RATE, ptt_key=VOICE_PTT_KEY,
             # Real drone: E-STOP from the video window goes out at once, even mid-command.
@@ -469,7 +534,7 @@ def main():
         gemini_tools_text = None
         gemini_tools_voice = None
         gemini_contents = []
-        if LLM_PROVIDER == "gemini":
+        if LLM_PROVIDER == "gemini" or voice_enabled:
             if not os.environ.get("GEMINI_API_KEY"):
                 logging.error("GEMINI_API_KEY not found. Please check your .env file.")
             http_kwargs = {"timeout": GEMINI_TIMEOUT_MS}
@@ -567,6 +632,9 @@ def main():
                             )
                         )
                         gemini_contents = trim_gemini_history(gemini_contents)
+                    else:
+                        messages.append({'role': 'user', 'content': f"[Direct command] {prompt.strip()}"})
+                        messages.append({'role': 'assistant', 'content': direct_result})
                     continue
 
                 logging.info("Not a direct command; forwarding to LLM...")
@@ -726,38 +794,144 @@ def main():
                     gemini_contents = trim_gemini_history(gemini_contents)
 
                 else:
-                    messages.append({'role': 'user', 'content': prompt})
-                    response = ollama.chat(
-                        model=LLM_MODEL,
-                        messages=messages,
-                        tools=tools_definitions,
-                        think=LLM_THINK,
-                        keep_alive=LLM_KEEP_ALIVE
-                    )
-                    log_token_rate(response, "tool decision")
+                    CYAN = '\033[96m'
+                    YELLOW = '\033[93m'
+                    ENDC = '\033[0m'
+                    if audio_bytes is not None:
+                        started = time.time()
+                        prompt = transcribe_with_gemini(gemini_client, audio_bytes)
+                        logging.info(f"Gemini speech-to-text latency: {time.time() - started:.2f}s")
+                        if not prompt:
+                            print(f"{CYAN}[Voice] No clear speech heard. Please say it again.{ENDC}")
+                            continue
+                        print(f"{CYAN}[Voice -> Text] {prompt}{ENDC}")
 
-                    response_message = response['message']
-                    messages.append(response_message)
-
-                    tool_calls = extract_tool_calls(response_message)
-                    if not tool_calls:
-                        logging.info(f"LLM: {response_message['content']}")
-                        continue
-
-                    for func_name, args in tool_calls:
-                        logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
-                        if func_name in ALLOWED_TOOLS:
-                            tool_func = getattr(drone_tools, func_name)
-                            with drone_lock:
-                                result = tool_func(**args)
-                            logging.info(f"Tool result: {result}")
-                            messages.append({'role': 'tool', 'content': result})
+                    goal = prompt
+                    # Step 0 is the user's command. After the drone has moved, the program sends
+                    # the new camera view and asks whether the command is done; if it asked to
+                    # reach something that is not reached yet, the model answers with the next
+                    # moves. Repeats up to AUTO_MAX_STEPS times. (The model was asked to call a
+                    # "look again" tool itself first, but it rarely did, and the extra tool made
+                    # it drop steps of plain commands.)
+                    for step in range(AUTO_MAX_STEPS + 1):
+                        if step == 0:
+                            content = prompt
                         else:
-                            logging.error(f"Error: LLM attempted to call unknown tool '{func_name}'")
-                            messages.append({
-                                'role': 'tool',
-                                'content': f"Error: unknown tool '{func_name}'."
-                            })
+                            content = (
+                                f'[Check {step}/{AUTO_MAX_STEPS}] This is the new camera view after your moves. '
+                                f'The user\'s command was: "{goal}". If that command is now fully done, reply '
+                                'only DONE and call no tool. Plain commands such as take off, land, or '
+                                'moving/rotating by a given amount are always done once executed. If the '
+                                'command asks to reach or find something and it is not reached yet, call the '
+                                f'next moves (each at most {AUTO_STEP_MAX_CM} cm). If you cannot see the '
+                                'target, rotate to search for it, or say that you cannot find it.'
+                            )
+                        user_message = {'role': 'user', 'content': content}
+                        image = video_streamer.get_jpeg(CAMERA_FRAME_WIDTH) if SEND_CAMERA_FRAME else None
+                        if image:
+                            user_message['images'] = [image]
+                        messages = trim_ollama_history(messages)
+                        messages.append(user_message)
+                        started = time.time()
+                        try:
+                            response = ollama_client.chat(
+                                model=LLM_MODEL,
+                                messages=messages,
+                                tools=tools_definitions,
+                                think=LLM_THINK,
+                                keep_alive=LLM_KEEP_ALIVE
+                            )
+                        except Exception:
+                            messages.pop()
+                            raise
+                        logging.info(f"Ollama ({LLM_MODEL}) latency: {time.time() - started:.2f}s"
+                                     f"{' (with camera image)' if image else ''}")
+                        log_token_rate(response, "tool decision")
+
+                        response_message = response['message']
+                        messages.append(response_message)
+
+                        tool_calls = extract_tool_calls(response_message)
+                        reply_text = (response_message.get('content') or '').strip()
+                        if step > 0 and not tool_calls and reply_text.upper().startswith('DONE'):
+                            print(f"{CYAN}[Auto] Command done.{ENDC}")
+                            break
+                        if reply_text and (not tool_calls or step > 0):
+                            print(f"{CYAN}[LLM] {reply_text}{ENDC}")
+                        if not tool_calls:
+                            if not reply_text:
+                                logging.info("LLM returned no action or message.")
+                            break
+
+                        cmd_summary = " -> ".join(format_tool_call(name, a) for name, a in tool_calls)
+                        label = f"[Auto step {step}] " if step > 0 else ""
+                        print(f"{YELLOW}{label}[Generated Cmd] {cmd_summary}{ENDC}")
+
+                        aborted_remaining = False
+                        for idx, (func_name, args) in enumerate(tool_calls):
+                            if not aborted_remaining and not video_streamer.events.empty():
+                                # A window key (l / x / q) or a new voice command arrived: stop here
+                                # and let the main loop handle it.
+                                logging.warning("New input from the window: stopping the remaining steps.")
+                                aborted_remaining = True
+                            if aborted_remaining:
+                                result = f"Skipped '{func_name}' because a previous step failed or the user interrupted."
+                                logging.warning(result)
+                                messages.append({'role': 'tool', 'tool_name': func_name, 'content': result})
+                                continue
+                            if idx > 0:
+                                # Brief pause between chained actions so Tello finishes stabilizing.
+                                time.sleep(0.5)
+
+                            try:
+                                requested_cm = int(args.get('distance_cm') or 0)
+                            except (TypeError, ValueError):
+                                requested_cm = 0  # the move tool itself reports the bad value
+                            if step > 0 and func_name == 'move' and requested_cm > AUTO_STEP_MAX_CM:
+                                logging.info(f"Automatic step: move shortened from {args['distance_cm']} "
+                                             f"to {AUTO_STEP_MAX_CM} cm.")
+                                args = dict(args, distance_cm=AUTO_STEP_MAX_CM)
+
+                            logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
+                            if func_name in ALLOWED_TOOLS:
+                                tool_func = getattr(drone_tools, func_name)
+                                if func_name == "takeoff":
+                                    may_be_airborne = True
+                                try:
+                                    with drone_lock:
+                                        result = tool_func(**args)
+                                    logging.info(f"Tool result: {result}")
+                                    if func_name in ["land", "emergency_stop"] and not tello.is_flying:
+                                        may_be_airborne = False
+                                except (TypeError, ValueError) as te:
+                                    result = f"Error: invalid arguments for '{func_name}': {te}"
+                                    logging.error(result)
+                            else:
+                                result = f"Error: unknown tool '{func_name}'."
+                                logging.error(f"Error: LLM attempted to call unknown tool '{func_name}'")
+
+                            lower_res = result.lower()
+                            if ("failed" in lower_res or "refused" in lower_res
+                                    or lower_res.startswith("error")):
+                                aborted_remaining = True
+                            messages.append({'role': 'tool', 'tool_name': func_name, 'content': result})
+                        # Check the new view only after the drone actually moved, and only if
+                        # nothing failed or interrupted the steps.
+                        moved = any(name in ('takeoff', 'move', 'rotate') for name, _ in tool_calls)
+                        if not (SEND_CAMERA_FRAME and moved and AUTO_MAX_STEPS > 0) or aborted_remaining:
+                            break
+                        if not video_streamer.events.empty() or not video_streamer.running:
+                            logging.warning("New input from the window: automatic flight stopped.")
+                            break
+                        if not tello.is_flying:
+                            logging.warning("The drone is not flying: automatic flight stopped.")
+                            break
+                        if step == AUTO_MAX_STEPS:
+                            print(f"{CYAN}[Auto] Reached the limit of {AUTO_MAX_STEPS} automatic checks; "
+                                  f"hovering. Give a new command to continue.{ENDC}")
+                            break
+                        # The video lags a little behind the drone; wait for a settled picture.
+                        time.sleep(1.0)
 
                 # Skip asking the LLM to summarize the tool result: the action is already
                 # complete and logged above, saving an extra round-trip. Tool outputs remain

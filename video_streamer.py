@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import queue
@@ -151,6 +152,25 @@ class VideoStreamer:
             msg = f"Capture failed: {e}"
             logging.error(msg)
             return msg
+
+    def get_jpeg(self, max_width: int = 640) -> Optional[bytes]:
+        """
+        The current camera frame as JPEG bytes, shrunk to at most max_width pixels wide,
+        to send to an LLM with a command. None when no frame has arrived yet.
+        """
+        frame = self.frame
+        if frame is None:
+            return None
+        try:
+            image = Image.fromarray(np.ascontiguousarray(frame))
+            if image.width > max_width:
+                image = image.resize((max_width, round(image.height * max_width / image.width)))
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=85)
+            return buffer.getvalue()
+        except Exception as e:
+            logging.warning(f"Could not prepare the camera frame for the LLM: {e}")
+            return None
 
     # --- Window keys ---
     def _handle_event(self, pygame, ev):

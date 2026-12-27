@@ -1,11 +1,16 @@
 # LLM backend: "gemini" or "ollama"
-LLM_PROVIDER = "gemini"
+LLM_PROVIDER = "ollama"
 
 # Gemini cloud model name
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
-# Local Ollama model name (used when LLM_PROVIDER = "ollama")
-LLM_MODEL = "qwen3:1.7b"
+# Ollama model name (used when LLM_PROVIDER = "ollama").
+# Which Ollama server is used comes from OLLAMA_HOST in .env:
+#   OLLAMA_HOST=http://<server address>   -> a remote server, e.g. a shared server over Tailscale
+#   (not set)                            -> the Ollama on this computer, http://localhost:11434
+# "qwen3.8:27b" is on the shared server (it also understands images);
+# "qwen3:1.7b" is the small model for a local Ollama.
+LLM_MODEL = "qwen3.8:27b"
 
 # Whether the model may "think" before answering (Ollama). With thinking on, qwen3 takes roughly
 # 5-10 seconds per command on this machine; with it off, about 1 second, and it picked the
@@ -44,7 +49,8 @@ ALWAYS_USE_LLM = False
 
 # --- Voice input (Gemini multimodal audio) ---
 # True : Hold VOICE_PTT_KEY (or press [Enter] on an empty line) in main.py to record a voice
-#        command and send it to Gemini.
+#        command and send it to Gemini. With LLM_PROVIDER = "ollama", Gemini only writes down
+#        what was said and the Ollama model decides what to do (needs GEMINI_API_KEY in .env).
 # False: Text-only input.
 ENABLE_VOICE = True
 
@@ -54,6 +60,27 @@ VOICE_PTT_KEY = " "
 
 # Audio sample rate in Hz for microphone recording (16000 Hz is compact and clear for speech).
 VOICE_SAMPLE_RATE = 16000
+
+# --- Camera to the LLM (Ollama backend) ---
+# True : every command sent to the Ollama model carries the current camera frame, so it can
+#        answer "what do you see" or "fly to the lamp". Needs a model that understands images
+#        (qwen3.8:27b does). Each image adds upload and reading time.
+# False: text only.
+SEND_CAMERA_FRAME = True
+
+# Width in pixels the frame is shrunk to before sending (Tello frames are 960x720).
+# Smaller is faster; 640 keeps enough detail to recognise furniture and doors.
+CAMERA_FRAME_WIDTH = 640
+
+# Automatic steps toward something the camera sees ("fly to the lamp"): after the drone
+# moves, the program sends the new camera view and asks whether the command is done. If not,
+# the model flies a little more, and so on, until it answers DONE. For plain commands
+# ("go up 30") this check answers DONE at once and adds about half a second.
+# AUTO_MAX_STEPS : how many new views it is shown after your command (0 turns this off).
+# AUTO_STEP_MAX_CM: longest single move during those automatic steps, in cm.
+# Pressing l (land), x (E-STOP) or talking in the video window stops the automatic steps.
+AUTO_MAX_STEPS = 6
+AUTO_STEP_MAX_CM = 50
 
 # --- Safety limits ---
 # Maximum distance for a single move (cm). Any larger value from the user or LLM is rejected.
