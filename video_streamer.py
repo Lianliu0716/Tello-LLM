@@ -43,7 +43,8 @@ class VideoStreamer:
     """
 
     def __init__(self, tello_instance: Tello, voice_enabled: bool = False, sample_rate: int = 16000,
-                 ptt_key: str = " ", on_emergency: Optional[Callable[[], None]] = None):
+                 ptt_key: str = " ", on_emergency: Optional[Callable[[], None]] = None,
+                 on_land: Optional[Callable[[], None]] = None):
         self.tello = tello_instance
         self.frame = None
         self.display_frame = None
@@ -55,6 +56,7 @@ class VideoStreamer:
         self.sample_rate = sample_rate
         self.ptt_key = ptt_key
         self.on_emergency = on_emergency
+        self.on_land = on_land
         self._stream = None
         self._chunks = []
         self._rec_started = 0.0
@@ -187,6 +189,8 @@ class VideoStreamer:
                 self._show_status("E-STOP")
             elif ev.key == pygame.K_l:
                 self._stop_recording(send=False)
+                if self.on_land:
+                    self.on_land()  # real drone: stop and land at once, even if a command is running
                 self.events.put(("text", "l"))
                 self._show_status("Land")
             elif ev.key == pygame.K_c:

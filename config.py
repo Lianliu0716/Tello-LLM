@@ -12,6 +12,11 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 # "qwen3:1.7b" is the small model for a local Ollama.
 LLM_MODEL = "qwen3.8:27b"
 
+# Longest wait for an answer from the Ollama server, in seconds. A shared server can be busy
+# (requests wait their turn) or the connection can drop; without a limit the drone would hover
+# and wait forever. After this, the command is dropped and the drone keeps hovering.
+OLLAMA_TIMEOUT_S = 20
+
 # Whether the model may "think" before answering (Ollama). With thinking on, qwen3 takes roughly
 # 5-10 seconds per command on this machine; with it off, about 1 second, and it picked the
 # same tools in our tests. Keep it off for flying: a slow answer leaves the drone hovering.
@@ -38,6 +43,13 @@ KEEPALIVE_INTERVAL = 5
 # Whether to display the live video window (pygame). In it, hold the push-to-talk key to talk.
 # Set to False in headless or remote setups.
 SHOW_VIDEO_STREAM = True
+
+# Practice mode: the drone never takes off or moves; its camera and sensors still work.
+# The program decides as usual, but prints each move ("move forward 50 cm") for you to do by
+# hand, holding the drone; press Enter when done and it looks at the new view. Use it to try
+# camera-guided flying ("fly to the lamp") without risk. Typing s, or pressing l / x in the
+# window, stops the current command.
+DRY_RUN = False
 
 # Whether to connect to a real Tello drone. Set to False to use the local simulator for debugging.
 USE_REAL_DRONE = False
@@ -90,9 +102,14 @@ CAMERA_FRAME_WIDTH = 640
 # ("go up 30") this check answers DONE at once and adds about half a second.
 # AUTO_MAX_STEPS : how many new views it is shown after your command (0 turns this off).
 # AUTO_STEP_MAX_CM: longest single move during those automatic steps, in cm.
+# AUTO_STEP_MAX_DEG: largest single turn during those automatic steps.
 # Pressing l (land), x (E-STOP) or talking in the video window stops the automatic steps.
-AUTO_MAX_STEPS = 6
+AUTO_MAX_STEPS = 5
 AUTO_STEP_MAX_CM = 50
+# Largest single turn during those automatic steps, in degrees. Searching for a target in
+# small turns gives the model a picture after each one. Commands you give ("turn right 90")
+# are not limited.
+AUTO_STEP_MAX_DEG = 45
 
 # --- Safety limits ---
 # Maximum distance for a single move (cm). Any larger value from the user or LLM is rejected.
@@ -105,6 +122,12 @@ MAX_MOVE_CM = 100
 # Note : Only the Tello Talent (RoboMaster TT) with the expansion kit has a front ToF sensor;
 #        standard Tello / Tello EDU drones only have a downward sensor.
 REQUIRE_FRONT_SENSOR = True
+
+# How far the front sensor can see, in cm (about 1 m). It reports "nothing within range"
+# beyond that, so it cannot tell whether a long forward move is clear. Forward moves longer
+# than FRONT_SENSOR_RANGE_CM - FRONT_SAFETY_MARGIN_CM (70 cm) are flown in shorter pieces,
+# with a sensor check before each.
+FRONT_SENSOR_RANGE_CM = 100
 
 # Minimum clearance to keep in front of the drone after moving forward (cm).
 # Forward moves are refused when front_distance < move_distance + FRONT_SAFETY_MARGIN_CM.

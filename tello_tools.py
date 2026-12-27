@@ -1,9 +1,9 @@
 import logging
 import re
 import time
-from typing import Optional
+from typing import Callable, Optional
 
-from config import MAX_MOVE_CM, REQUIRE_FRONT_SENSOR, FRONT_SAFETY_MARGIN_CM
+from config import MAX_MOVE_CM, REQUIRE_FRONT_SENSOR, FRONT_SAFETY_MARGIN_CM, FRONT_SENSOR_RANGE_CM
 
 MIN_MOVE_CM = 20  # Minimum movement distance supported by Tello hardware
 
@@ -63,9 +63,24 @@ class DroneTools:
     Wraps all drone control tools callable by the LLM.
     Each public method is an independent, atomic drone action.
     """
-    def __init__(self, tello_instance, video_streamer=None):
+    def __init__(self, tello_instance, video_streamer=None, dry_run: bool = False,
+                 hand_move: Optional[Callable[[str], bool]] = None):
         self.tello = tello_instance
         self.video_streamer = video_streamer  # set after VideoStreamer is started
+        # Practice mode (config.DRY_RUN): flight commands are never sent. hand_move(instruction)
+        # shows what to do by hand and returns False if the user stopped instead.
+        self.dry_run = dry_run
+        self.hand_move = hand_move
+        self.dry_flying = False  # practice mode: whether the drone is "in the air" (held up)
+
+    def is_flying(self) -> bool:
+        return self.dry_flying if self.dry_run else self.tello.is_flying
+
+    def _practice(self, instruction: str, done: str) -> str:
+        """Practice mode: ask the user to do the move by hand instead of flying it."""
+        if self.hand_move is not None and not self.hand_move(instruction):
+            return "Refused: the user stopped this practice command."
+        return f"{done} (practice mode: done by hand)"
 
     def _explain_failure(self, action: str, error: Exception) -> str:
         """Turn a low-level failure into a message that says what happened and what to do."""
@@ -91,6 +106,11 @@ class DroneTools:
 
     def takeoff(self) -> str:
         """Commands the drone to take off from the ground."""
+        if self.dry_run:
+            result = self._practice("Lift the drone to about 80 cm above the floor, camera facing forward",
+                                    "Drone took off successfully.")
+            self.dry_flying = not result.startswith("Refused")
+            return result
         try:
             # Tello SDK's takeoff is blocking and returns only after succeeding or failing.
             self.tello.takeoff()
@@ -101,6 +121,9 @@ class DroneTools:
 
     def land(self) -> str:
         """Commands the drone to land on the ground."""
+        if self.dry_run:
+            self.dry_flying = False
+            return self._practice("Put the drone down", "Drone landed successfully.")
         try:
             self.tello.land()
             return "Drone landed successfully."
@@ -133,12 +156,35 @@ class DroneTools:
             return (f"Refused: distance {distance_cm} cm is outside the safe range. "
                     f"Single moves must be between {MIN_MOVE_CM} and {MAX_MOVE_CM} cm.")
 
-        if direction == 'forward':
-            refusal = self._check_front_clearance(distance_cm)
+        if direction != 'forward':
+            return self._move_once(direction, distance_cm)
+
+        # The front sensor sees only about FRONT_SENSOR_RANGE_CM ahead, so it can vouch for at
+        # most that minus the safety margin. Longer forward moves are flown in equal pieces of
+        # at most that length, with a sensor check before each piece.
+        longest_checked = max(MIN_MOVE_CM, FRONT_SENSOR_RANGE_CM - FRONT_SAFETY_MARGIN_CM)
+        pieces = -(-distance_cm // longest_checked)  # ceiling division
+        sizes = [distance_cm // pieces + (1 if i < distance_cm % pieces else 0) for i in range(pieces)]
+        if pieces > 1:
+            logging.info(f"Forward {distance_cm} cm is longer than the front sensor can check "
+                         f"({longest_checked} cm): flying it as {' + '.join(map(str, sizes))} cm.")
+        done = 0
+        for size in sizes:
+            refusal = self._check_front_clearance(size)
             if refusal:
                 logging.warning(refusal)
-                return refusal
+                return refusal if done == 0 else f"Refused after moving forward {done} cm: {refusal}"
+            result = self._move_once('forward', size)
+            if not result.startswith("Moved"):
+                return result if done == 0 else f"Moved forward {done} cm, then: {result}"
+            done += size
+        return f"Moved forward by {distance_cm} cm." if pieces == 1 else (
+            f"Moved forward by {distance_cm} cm (in {pieces} pieces, front sensor checked before each).")
 
+    def _move_once(self, direction: str, distance_cm: int) -> str:
+        if self.dry_run:
+            return self._practice(f"Move the drone {direction} {distance_cm} cm",
+                                  f"Moved {direction} by {distance_cm} cm.")
         try:
             move_func = getattr(self.tello, f"move_{direction}")
             move_func(distance_cm)
@@ -210,6 +256,10 @@ class DroneTools:
         if not 1 <= degrees <= 360:
             return f"Error: invalid angle {degrees}. Degrees must be between 1 and 360."
 
+        if self.dry_run:
+            turn = "right (clockwise)" if direction == 'clockwise' else "left (counter-clockwise)"
+            return self._practice(f"Turn the drone {turn} by {degrees} degrees",
+                                  f"Rotated {direction} by {degrees} degrees.")
         try:
             if direction == 'clockwise':
                 self.tello.rotate_clockwise(degrees)
@@ -241,6 +291,9 @@ class DroneTools:
 
     def emergency_stop(self) -> str:
         """Immediately stops all motors of the drone. Use only in an emergency."""
+        if self.dry_run:
+            self.dry_flying = False
+            return "Emergency stop (practice mode: nothing was sent to the drone)."
         try:
             self.tello.emergency()
             self.tello.is_flying = False

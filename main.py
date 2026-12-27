@@ -13,8 +13,8 @@ from config import (LLM_PROVIDER, GEMINI_MODEL, LLM_MODEL, LLM_THINK, LLM_KEEP_A
                     TELLO_COMMAND_TIMEOUT, SHOW_VIDEO_STREAM, USE_REAL_DRONE,
                     ALWAYS_USE_LLM, KEEPALIVE_INTERVAL, TELLO_IP,
                     ENABLE_VOICE, VOICE_SAMPLE_RATE, VOICE_PTT_KEY,
-                    SEND_CAMERA_FRAME, CAMERA_FRAME_WIDTH, AUTO_MAX_STEPS, AUTO_STEP_MAX_CM,
-                    SPEECH_TO_TEXT, WHISPER_MODEL_SIZE)
+                    SEND_CAMERA_FRAME, CAMERA_FRAME_WIDTH, AUTO_MAX_STEPS, AUTO_STEP_MAX_CM, AUTO_STEP_MAX_DEG,
+                    SPEECH_TO_TEXT, WHISPER_MODEL_SIZE, DRY_RUN, OLLAMA_TIMEOUT_S)
 from tello_tools import DroneTools
 from video_streamer import VideoStreamer
 from llm_tools import tools_definitions
@@ -41,7 +41,7 @@ if LLM_PROVIDER != "gemini":
     # OLLAMA_HOST in .env points at a remote Ollama server (e.g. a shared one, over
     # Tailscale). Without it, the Ollama running on this computer is used.
     OLLAMA_HOST = os.getenv("OLLAMA_HOST") or "http://localhost:11434"
-    ollama_client = ollama.Client(host=OLLAMA_HOST)
+    ollama_client = ollama.Client(host=OLLAMA_HOST, timeout=OLLAMA_TIMEOUT_S)
 
 # --- Select real Tello or MockTello based on config ---
 if USE_REAL_DRONE:
@@ -142,6 +142,17 @@ def transcribe_with_gemini(gemini_client, audio_bytes: bytes) -> str:
     )
     text = extract_gemini_text(response).strip().strip('"')
     return "" if not text or "[unclear]" in text.lower() else text
+
+
+def land_now():
+    """
+    Window key l on the real drone: "stop" (hover, accepted at any time by SDK 2.0 drones such
+    as the RoboMaster TT) and then "land", sent straight over UDP so that a running move or a
+    slow LLM answer does not delay the landing.
+    """
+    send_udp_direct("stop", repeats=1)
+    time.sleep(0.3)
+    send_udp_direct("land", repeats=3)
 
 
 def keepalive_loop(tello, stop_event: threading.Event):
@@ -310,7 +321,8 @@ SYSTEM_PROMPT = (
     'When the user refers to something that can be seen (e.g. "fly to the lamp", "what do you see", '
     '"go through the door"), use the image to decide the direction and the distance, and keep each '
     'move small (20-100 cm), because you only see one picture per command. If the target is not in '
-    'the image, rotate to look for it or say that you cannot see it. If the user only asks what you '
+    'the image, rotate (at most 45 degrees at a time) to look for it, or say that you cannot see it. '
+    'If the user only asks what you '
     'see, answer in words and call no tool.'
 )
 
@@ -408,7 +420,9 @@ def warm_up_llm():
         )
         logging.info(f"LLM '{LLM_MODEL}' is loaded and ready ({time.time() - started:.1f}s).")
     except Exception as e:
-        logging.warning(f"Could not preload the LLM (direct commands still work): {e}")
+        logging.warning(f"Could not reach the LLM at startup: {e}. Typed direct commands still work. "
+                        "If this is the remote server, check the internet connection and Tailscale "
+                        "(python utils/net_check.py).")
 
 
 def try_direct_command_execution(prompt: str, drone_tools: DroneTools) -> Union[str, None]:
@@ -528,14 +542,29 @@ def main():
         video_streamer = VideoStreamer(
             tello, voice_enabled=voice_enabled, sample_rate=VOICE_SAMPLE_RATE, ptt_key=VOICE_PTT_KEY,
             # Real drone: E-STOP from the video window goes out at once, even mid-command.
-            on_emergency=(lambda: send_udp_direct("emergency", repeats=3)) if USE_REAL_DRONE else None)
+            on_emergency=(lambda: send_udp_direct("emergency", repeats=3)) if USE_REAL_DRONE else None,
+            on_land=land_now if USE_REAL_DRONE and not DRY_RUN else None)
         video_streamer.start()
         if SHOW_VIDEO_STREAM:
             logging.info(f"Video window started. In the window: hold [{PTT_KEY_NAME}] to talk, "
                          "c = capture, x = E-STOP, l = land, q = quit.")
         else:
             logging.info("Video stream running in background (display disabled).")
-        drone_tools = DroneTools(tello, video_streamer=video_streamer)
+        def hand_move(instruction: str) -> bool:
+            """Practice mode: show a move to do by hand; True once done, False if stopped."""
+            print(f"\033[95m[Practice] Do this by hand: {instruction}\033[0m")
+            text, audio = read_command_or_voice(
+                "   Press Enter when done (s = stop this command): ",
+                sample_rate=VOICE_SAMPLE_RATE, ptt_key=None, events=video_streamer.events)
+            if audio is not None or (text or "").strip().lower() in ("s", "stop", "l", "x", "q", "quit"):
+                print("\033[95m[Practice] Stopped.\033[0m")
+                return False
+            return True
+
+        drone_tools = DroneTools(tello, video_streamer=video_streamer, dry_run=DRY_RUN, hand_move=hand_move)
+        if DRY_RUN:
+            logging.warning("=== PRACTICE MODE (DRY_RUN = True): the drone will NOT take off or move. "
+                            "Each move is shown for you to do by hand. ===")
         threading.Thread(target=keepalive_loop, args=(tello, keepalive_stop), daemon=True).start()
         # Load the Ollama model in the background so the prompt is available immediately.
         threading.Thread(target=warm_up_llm, daemon=True).start()
@@ -620,7 +649,7 @@ def main():
                         if acquired:
                             drone_lock.release()
                 elif not ALWAYS_USE_LLM:
-                    if cleaned == "takeoff":
+                    if cleaned == "takeoff" and not DRY_RUN:
                         may_be_airborne = True
                     with drone_lock:
                         direct_result = try_direct_command_execution(prompt, drone_tools)
@@ -765,7 +794,7 @@ def main():
                         logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
                         if func_name in ALLOWED_TOOLS:
                             tool_func = getattr(drone_tools, func_name)
-                            if func_name == "takeoff":
+                            if func_name == "takeoff" and not DRY_RUN:
                                 may_be_airborne = True
                             try:
                                 with drone_lock:
@@ -845,8 +874,9 @@ def main():
                                 'only DONE and call no tool. Plain commands such as take off, land, or '
                                 'moving/rotating by a given amount are always done once executed. If the '
                                 'command asks to reach or find something and it is not reached yet, call the '
-                                f'next moves (each at most {AUTO_STEP_MAX_CM} cm). If you cannot see the '
-                                'target, rotate to search for it, or say that you cannot find it.'
+                                f'next moves (each at most {AUTO_STEP_MAX_CM} cm, each turn at most '
+                                f'{AUTO_STEP_MAX_DEG} degrees). If you cannot see the target, rotate to '
+                                'search for it, or say that you cannot find it.'
                             )
                         user_message = {'role': 'user', 'content': content}
                         image = video_streamer.get_jpeg(CAMERA_FRAME_WIDTH) if SEND_CAMERA_FRAME else None
@@ -863,8 +893,13 @@ def main():
                                 think=LLM_THINK,
                                 keep_alive=LLM_KEEP_ALIVE
                             )
-                        except Exception:
+                        except Exception as e:
                             messages.pop()
+                            if 'timeout' in type(e).__name__.lower() or 'timed out' in str(e).lower():
+                                print(f"{CYAN}[LLM] The server did not answer within {OLLAMA_TIMEOUT_S} s "
+                                      "(busy or connection lost). The drone keeps hovering: say the "
+                                      f"command again, or press l to land.{ENDC}")
+                                break
                             raise
                         logging.info(f"Ollama ({LLM_MODEL}) latency: {time.time() - started:.2f}s"
                                      f"{' (with camera image)' if image else ''}")
@@ -875,7 +910,11 @@ def main():
 
                         tool_calls = extract_tool_calls(response_message)
                         reply_text = (response_message.get('content') or '').strip()
-                        if step > 0 and not tool_calls and reply_text.upper().startswith('DONE'):
+                        # The model may explain first and put DONE at the end ("... reached it. DONE").
+                        if step > 0 and not tool_calls and re.search(r'\bDONE\b', reply_text):
+                            remark = re.sub(r'\s*\bDONE\b\.?\s*', ' ', reply_text).strip()
+                            if remark:
+                                print(f"{CYAN}[LLM] {remark}{ENDC}")
                             print(f"{CYAN}[Auto] Command done.{ENDC}")
                             break
                         if reply_text and (not tool_calls or step > 0):
@@ -913,11 +952,19 @@ def main():
                                 logging.info(f"Automatic step: move shortened from {args['distance_cm']} "
                                              f"to {AUTO_STEP_MAX_CM} cm.")
                                 args = dict(args, distance_cm=AUTO_STEP_MAX_CM)
+                            try:
+                                requested_deg = int(float(args.get('degrees') or 0))
+                            except (TypeError, ValueError):
+                                requested_deg = 0  # the rotate tool itself reports the bad value
+                            if step > 0 and func_name == 'rotate' and requested_deg > AUTO_STEP_MAX_DEG:
+                                logging.info(f"Automatic step: turn reduced from {args['degrees']} "
+                                             f"to {AUTO_STEP_MAX_DEG} degrees.")
+                                args = dict(args, degrees=AUTO_STEP_MAX_DEG)
 
                             logging.info(f"LLM calling tool: `{func_name}` with args: {args}")
                             if func_name in ALLOWED_TOOLS:
                                 tool_func = getattr(drone_tools, func_name)
-                                if func_name == "takeoff":
+                                if func_name == "takeoff" and not DRY_RUN:
                                     may_be_airborne = True
                                 try:
                                     with drone_lock:
@@ -945,7 +992,7 @@ def main():
                         if not video_streamer.events.empty() or not video_streamer.running:
                             logging.warning("New input from the window: automatic flight stopped.")
                             break
-                        if not tello.is_flying:
+                        if not drone_tools.is_flying():
                             logging.warning("The drone is not flying: automatic flight stopped.")
                             break
                         if step == AUTO_MAX_STEPS:
